@@ -599,7 +599,7 @@ real time, and remove it when the cause is fixed.
   all-users shortcut, the HKLM uninstall entry or the Event Log source) changed. Never run
   `install.ps1 -Machine` or `uninstall.ps1 -Machine` any other way: elevated (as GitHub's
   runners are), they would write this computer's Program Files, HKLM and Start menu. A real
-  System-context install is a manual check (#189).
+  System-context install is a manual check (sitting 3, still open for firm-wide rollout, DEC-101).
 - **A file written over in place can come out with permissions of its own (#111 B6b).** On
   GitHub's elevated runner, `current.json` (replaced with `File.Replace`) or `uninstall.ps1`
   (`Copy-Item -Force` over the old one) in a machine install came out with permissions of
