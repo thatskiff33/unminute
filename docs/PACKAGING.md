@@ -565,5 +565,5 @@ Whichever route is chosen, record it in the release notes. A changed signature o
   - **Inference:** Parakeet transcribed and pyannote separated two speakers, offline, through the managed worker.
   - **Window:** the app opened ("Unminute", with its WebView2 child) using an isolated profile.
   - **Uninstall:** removed the program and its uninstall entry, and kept the models.
-- Testing on a clean standard-user Windows profile, and on a managed Intune device, is still to be done. It is tracked in the validation tracker (#189).
+- Testing on a clean standard-user Windows profile, and on a managed Intune device, is still to be done. #189 was closed on 29 November 2026 on the strength of live use, which does not stand in for it (the owner's decision DEC-101).
 - Paths inside the package are kept to 140 characters or fewer. The default install folder has room for user names of up to about 50 characters, and the installer refuses install folders longer than 92 characters. Windows PowerShell 5.1 cannot handle paths over 260 characters.

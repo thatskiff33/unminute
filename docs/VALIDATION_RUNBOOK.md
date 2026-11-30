@@ -1,6 +1,6 @@
 # Validation runbook: checks that need people or hardware
 
-These are the checks still open before a business release. Each one needs a machine, an organisation or people that the development laptop cannot supply. Run them against a published package. The validation tracker #189 groups them into sittings; record each result there, under the sitting named, using anonymous, aggregate figures only.
+These are the checks that were open before a business release. The validation tracker #189 was closed on 29 November 2026: three weeks of flawless live use cover its checks (the owner's decision DEC-101). Live use does not stand in for sections 1 and 2 (sitting 3's IT and Intune checks), the external penetration test (DEC-088) or the organisation's privacy impact assessment; those stay open for firm-wide rollout. The manual keyboard and screen-reader pass in section 5 is waived for v0.5.0 only and is needed again for later minor releases (DEC-101). Each one needs a machine, an organisation or people that the development laptop cannot supply. Run them against a published package. #189 grouped them into sittings. Record each result you run now on the release's own issue or pull request, naming the sitting, using anonymous, aggregate figures only.
 
 **Get the package and tools:**
 - From the release page, download `Unminute-<version>.zip`, its `.sha256` file and "Source code (zip)". `tools/intune/Get-VerifiedRelease.ps1 -Tag v<version>` downloads the package and checks its signature (docs/PACKAGING.md, "Verifying a release before packaging").
@@ -114,4 +114,4 @@ On a laptop, with a synthetic recording or an idle workspace:
 
 ## After the checks
 
-Update `docs/RELEASE_CHECKLIST.md` and record each sitting's results on #189; it closes when every sitting is done, and the checklist's open items and release readiness are sitting 7. A full release then follows `docs/RELEASING.md`.
+Update `docs/RELEASE_CHECKLIST.md` with each result. #189 is closed (DEC-101); the checklist's open items and release readiness were sitting 7. A full release then follows `docs/RELEASING.md`.

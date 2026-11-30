@@ -227,12 +227,13 @@ On eight whole public meetings (AMI, 254 minutes), Parakeet v2 had a word error 
 
 ## Known limitations
 
-Checks that need people, hardware or IT are tracked together in #189.
+The validation tracker #189 was closed on 29 November 2026: three weeks of flawless live use cover its checks (the owner's decision DEC-101). Live use does not stand in for the external penetration test (DEC-088), the IT and Intune checks, or the organisation's privacy impact assessment, which stay open for firm-wide rollout.
 
-- Not yet tested on a clean standard-user Windows profile, through Intune on a managed device, or on Windows 10.
+- Not yet tested on a clean standard-user Windows profile, through Intune on a managed device, or on Windows 10. These IT checks are still open for firm-wide rollout (DEC-101).
+- The external penetration test (DEC-088) and the organisation's privacy impact assessment are not done; both are still open for firm-wide rollout (DEC-101).
 - The zip and the installer scripts are not code-signed. From 0.5.0, releases carry signed build provenance and a signed software bill of materials instead (see [Install](#install)); earlier releases rest on the published `.sha256` and the installer's per-file check.
 - Transcription quality has been measured on public and synthetic audio only, not on representative business recordings.
-- Not yet tested with a screen reader, Windows contrast themes or pilot users.
+- The manual keyboard and screen-reader pass is waived for v0.5.0 only, on the strength of live use (DEC-101); it is required again for later minor releases. Windows contrast themes and pilot users were covered by live use, not by recorded sittings (DEC-101).
 - Tested on one laptop only. The minimum and recommended hardware levels are untested.
 - Graphics card acceleration has been tested on one NVIDIA laptop GPU (RTX 500 Ada, 4 GB): speaker identification with synthetic audio (14 October 2026) and a public meeting recording (17 and 19 October 2026), Whisper with public meeting recordings (20 October 2026). Whisper on the card needs a card CTranslate2 can run at float16, which its documentation puts at compute capability 7.0 or later; on an older NVIDIA card Whisper runs on the processor and the meeting says so. Whisper large-v3 on the card can give slightly different text from the processor: on a 39-minute public meeting (AMI ES2004c), 11.8% of words differed, and the word error rate was 21.76% on the card in one direct run and 20.02% through the app, against 19.75% on the processor. AMD and Intel graphics are not supported.
 - Keeping the computer awake, and recording with the lid closed, follow Windows' documentation and have not yet been tested on a real laptop.
