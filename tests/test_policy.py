@@ -728,6 +728,85 @@ class WorkspacePolicyTests(unittest.TestCase):
             clear.assert_called_with(43)
             self.assertEqual(ws._clipboard_clears, [])
 
+    BUSY = "The clipboard is in use by another program. Try again."
+
+    def test_a_clear_of_a_busy_clipboard_is_tried_again(self):
+        # Audit of 7 Dec 2026, L26: a clear that found the clipboard held by
+        # another program was dropped, so the app's copy outlived
+        # ClipboardClearMinutes. The policy thread tries it again, and only
+        # ever as clear_if_unchanged of the same copy (K3).
+        from workspace import clipboard, handoff_ws
+        ws = self.open(ClipboardClearMinutes=5)
+        now = [100.0]
+        ws._clock = lambda: now[0]
+        ws._schedule_clipboard_clear(43, 0)
+        with mock.patch.object(clipboard, "clear_if_unchanged",
+                               side_effect=[clipboard.ClipboardError(self.BUSY), True]) as clear:
+            ws._policy_tick()
+            self.assertEqual(clear.call_count, 1)
+            self.assertEqual([c[:2] for c in ws._clipboard_clears],
+                             [(100.0 + handoff_ws.CLIPBOARD_RETRY_S, 43)])
+            # The policy thread sleeps until then, not for its idle wait.
+            self.assertEqual(ws._policy_wait_s(), handoff_ws.CLIPBOARD_RETRY_S)
+            ws._policy_tick()                                    # not due yet
+            self.assertEqual(clear.call_count, 1)
+            now[0] += handoff_ws.CLIPBOARD_RETRY_S
+            ws._policy_tick()
+        self.assertEqual(clear.call_args_list, [mock.call(43), mock.call(43)])
+        self.assertEqual(ws._clipboard_clears, [])
+
+    def test_something_copied_since_ends_the_retries(self):
+        # "Only if unchanged" holds for a retry too: clear_if_unchanged says
+        # the clipboard has moved on, and the clear is dropped.
+        from workspace import clipboard, handoff_ws
+        ws = self.open(ClipboardClearMinutes=5)
+        now = [100.0]
+        ws._clock = lambda: now[0]
+        ws._schedule_clipboard_clear(43, 0)
+        with mock.patch.object(clipboard, "clear_if_unchanged",
+                               side_effect=[clipboard.ClipboardError(self.BUSY), False]) as clear:
+            for _ in range(4):
+                ws._policy_tick()
+                now[0] += handoff_ws.CLIPBOARD_RETRY_S
+        self.assertEqual(clear.call_args_list, [mock.call(43), mock.call(43)])
+        self.assertEqual(ws._clipboard_clears, [])
+
+    def test_a_clipboard_that_stays_busy_is_given_up_on(self):
+        # The retries are bounded: after the last one the copy stays, as
+        # without the policy, and the policy thread goes back to its idle wait.
+        from workspace import app, clipboard, handoff_ws
+        ws = self.open(ClipboardClearMinutes=5)
+        now = [100.0]
+        ws._clock = lambda: now[0]
+        ws._schedule_clipboard_clear(43, 0)
+        with mock.patch.object(clipboard, "clear_if_unchanged",
+                               side_effect=clipboard.ClipboardError(self.BUSY)) as clear:
+            for _ in range(handoff_ws.CLIPBOARD_CLEAR_TRIES + 3):
+                ws._policy_tick()
+                now[0] += handoff_ws.CLIPBOARD_RETRY_S
+        self.assertEqual(clear.call_args_list,
+                         [mock.call(43)] * handoff_ws.CLIPBOARD_CLEAR_TRIES)
+        self.assertEqual(ws._clipboard_clears, [])
+        self.assertEqual(ws._policy_wait_s(), app.POLICY_IDLE_WAIT_S)
+
+    def test_closing_tries_a_busy_clipboard_again_at_once(self):
+        # At close there is no later: a pending clear is tried again straight
+        # away, a bounded number of times.
+        from workspace import clipboard, handoff_ws
+        ws = self.open(ClipboardClearMinutes=5)
+        ws._schedule_clipboard_clear(44, 300)
+        with mock.patch.object(clipboard, "clear_if_unchanged",
+                               side_effect=[clipboard.ClipboardError(self.BUSY), True]) as clear:
+            ws._flush_clipboard_clears()
+        self.assertEqual(clear.call_args_list, [mock.call(44), mock.call(44)])
+        ws._schedule_clipboard_clear(45, 300)
+        with mock.patch.object(clipboard, "clear_if_unchanged",
+                               side_effect=clipboard.ClipboardError(self.BUSY)) as clear:
+            ws._flush_clipboard_clears()
+        self.assertEqual(clear.call_args_list,
+                         [mock.call(45)] * handoff_ws.CLIPBOARD_CLOSE_TRIES)
+        self.assertEqual(ws._clipboard_clears, [])
+
     def test_handoff_file_name_and_folder(self):
         # The title is in the suggested name unless IT turns it off (the
         # owner's decision DEC-093); a bad or unreadable value gives the date

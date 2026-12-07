@@ -79,20 +79,17 @@ def copy_text(text):
     if sys.platform != "win32":
         raise ClipboardError("Copying is only available on Windows.")
     user32, kernel32 = _api()
-    # Everything is prepared before the clipboard is touched, so a failure
-    # here leaves the user's current clipboard as it was.
-    blocks = [(CF_UNICODETEXT, _global(kernel32, (text + "\0").encode("utf-16-le")))]
+    blocks, opened = [], False
     try:
+        # Everything is prepared before the clipboard is touched, so a failure
+        # here leaves the user's current clipboard as it was.
+        blocks.append((CF_UNICODETEXT, _global(kernel32, (text + "\0").encode("utf-16-le"))))
         for name, value in _PRIVACY_FORMATS:
             fmt = user32.RegisterClipboardFormatW(name)
             if fmt:
                 blocks.append((fmt, _global(kernel32, value)))
-    except ClipboardError:
-        for _, h in blocks:
-            kernel32.GlobalFree(h)
-        raise
-    _open(user32)
-    try:
+        _open(user32)                       # raises while another program holds it
+        opened = True
         if not user32.EmptyClipboard():
             raise ClipboardError("Copying failed. Try again.")
         for i, (fmt, handle) in enumerate(blocks):
@@ -101,10 +98,19 @@ def copy_text(text):
             elif fmt == CF_UNICODETEXT:
                 raise ClipboardError("Copying failed. Try again.")
     finally:
-        user32.CloseClipboard()
+        # On every path, a failure to open included (audit of 7 Dec 2026,
+        # L26): the clipboard is closed if it was opened, and every block it
+        # did not take is freed.
+        if opened:
+            user32.CloseClipboard()
         for _, h in blocks:
             if h:
                 kernel32.GlobalFree(h)
+    # Read once the clipboard is closed, not before: closing changes the
+    # number, because Windows then adds the text formats it converts to
+    # (measured on Windows 11, 7 Dec 2026: 3 higher after the close than just
+    # before it). A number read before the close would never match again, and
+    # clear_if_unchanged would never clear.
     return user32.GetClipboardSequenceNumber()
 
 

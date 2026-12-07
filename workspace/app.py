@@ -146,6 +146,7 @@ def _key_line(locked, code):
 
 
 _JOINERS = "\u200c\u200d"          # zero-width non-joiner and joiner (_plain_label)
+CLEAN_SLACK_CHARS = 1000           # _clean_text: room for characters cleaning removes
 
 
 def _plain_label(text):
@@ -164,10 +165,17 @@ def _clean_text(text, limit, label=False):
     tabs go and, for a title or speaker name (label), format characters too."""
     if not isinstance(text, str):
         raise WorkspaceError("Expected text.")
+    too_long = f"That is too long (limit {limit} characters)."
+    # Far over the limit: refused before any work on it (audit of 7 Dec 2026,
+    # L5). The room left is for what cleaning removes, which does not count
+    # towards the limit: the "\r" of each Windows line ending (so up to twice
+    # the limit), other control and format characters, and spaces around it.
+    if len(text) > 2 * limit + CLEAN_SLACK_CHARS:
+        raise WorkspaceError(too_long)
     text = "".join(ch for ch in text if ch in "\n\t" or ch >= " ")
     text = (_plain_label(text) if label else text).strip()
     if len(text) > limit:
-        raise WorkspaceError(f"That is too long (limit {limit} characters).")
+        raise WorkspaceError(too_long)
     return text
 
 
@@ -254,7 +262,7 @@ class Workspace(RecordingMixin, SettingsMixin, HandoffMixin, WatchedFoldersMixin
         self._templates = None
         self._templates_lock = threading.Lock()
         self.policy = policy.PolicySource(reader=policy_reader or policy.read_registry)
-        self._clipboard_clears = []       # (due, sequence) for ClipboardClearMinutes
+        self._clipboard_clears = []       # (due, sequence, tries left) for ClipboardClearMinutes
         self._clipboard_lock = threading.Lock()
         self._policy_wake = threading.Event()   # a clear was scheduled, or closing
         self._opener = opener
@@ -2469,7 +2477,7 @@ class Workspace(RecordingMixin, SettingsMixin, HandoffMixin, WatchedFoldersMixin
         if self._capturing():
             return 1.0
         with self._clipboard_lock:
-            due = min((t for t, _ in self._clipboard_clears), default=None)
+            due = min((c[0] for c in self._clipboard_clears), default=None)
         if due is None:
             return POLICY_IDLE_WAIT_S
         return max(0.0, min(due - self._clock(), POLICY_IDLE_WAIT_S))
