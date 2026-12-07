@@ -39,6 +39,10 @@ DEFAULT_ASSISTANT = ("ChatGPT", "https://chatgpt.com/")
 MAX_PROMPT_CHARS = 20_000
 MAX_TITLE_CHARS = 120
 MAX_REDACTIONS = 200
+MAX_REDACTION_CHARS = 200    # one word or phrase: a longer one is refused, never cut
+# The most entries set_options looks at, repeats and blank ones included,
+# so the work is bounded before any of it is done.
+MAX_REDACTION_LINES = 10 * MAX_REDACTIONS
 REDACTED = "[redacted]"
 
 # The working method shared by every built-in template: gather context, draft
@@ -483,13 +487,27 @@ def set_options(store, mid, omitted, redactions):
     v = store.active_version(mid)
     mine = set(store.passage_ids(v["id"])) if v else set()
     omitted = sorted(set(omitted) & mine)       # only this meeting's own passages
-    phrases = []
+    too_many = f"Up to {MAX_REDACTIONS} words or phrases can be redacted."
+    too_long = (f"A word or phrase to redact can have up to {MAX_REDACTION_CHARS} "
+                "characters. Shorten it, or split it into two.")
+    if len(redactions) > MAX_REDACTION_LINES:   # before any work on the list
+        raise HandoffError(too_many)
+    phrases, seen = [], set()
     for r in redactions:
+        # Refused, never cut: a phrase cut short would redact something other
+        # than what was typed. Checked as sent and again as it will be
+        # matched (normalising can lengthen it).
+        if len(r) > MAX_REDACTION_CHARS:
+            raise HandoffError(too_long)
         r = _one_line(r)
-        if r and r.casefold() not in {p.casefold() for p in phrases}:
-            phrases.append(r[:200])
-    if len(phrases) > MAX_REDACTIONS:
-        raise HandoffError(f"Up to {MAX_REDACTIONS} words or phrases can be redacted.")
+        if len(r) > MAX_REDACTION_CHARS:
+            raise HandoffError(too_long)
+        if not r or r.casefold() in seen:
+            continue
+        if len(phrases) == MAX_REDACTIONS:
+            raise HandoffError(too_many)
+        seen.add(r.casefold())
+        phrases.append(r)
     store.set_handoff_options(mid, json.dumps(omitted), json.dumps(phrases))
 
 
@@ -520,41 +538,104 @@ def _one_line(text):
     return " ".join(_visible(text, keep=()).split())
 
 
-def _redactor(phrases):
-    """Whole words only ("Ann" does not touch "Annual"), any spacing between
-    words, case-insensitive. Every match of every phrase is redacted, even
-    where two overlap ("call John" and "John Smith" in "call John Smith"),
-    or where one phrase's matches overlap ("na na" in "na na na"): their
-    spans are merged and each merged span becomes one marker, so no part of
-    a phrase is left showing (#561 review: a joined line can bring such
-    phrases together). Returns the text and the number of markers."""
-    phrases = [p for p in (_one_line(p) for p in phrases) if p]   # also ones saved before
-    if not phrases:
-        return lambda text: (text, 0)
-    words = [r"\s+".join(re.escape(w) for w in p.split()) for p in phrases]
-    # A lookahead finds a match at every start position, overlapping ones too.
-    patterns = [re.compile(r"(?<!\w)(?=(" + w + r")(?!\w))", re.IGNORECASE) for w in words]
-    # One combined pattern finds a match in a text exactly when some phrase
-    # matches in it, and quickly: a text it finds nothing in is left as it is.
-    any_phrase = re.compile(r"(?<!\w)(?:" + "|".join(words) + r")(?!\w)", re.IGNORECASE)
+_LETTER = r"[^\W\d_]"        # a letter, in any script
+_BETWEEN = r"[\W_]+"          # what may separate a phrase's words: anything but letters and digits
 
-    def redact(text):
-        if not any_phrase.search(text):
+
+def _phrase_pattern(phrase):
+    """The pattern for one phrase or name (one line, not empty), for a
+    case-insensitive search.
+
+    Whole words only: "Ann" does not touch "Annual". A match is refused only
+    where it would start or end inside a run of letters or, for a phrase
+    that starts or ends with a digit, inside a longer number ("12" does not
+    touch "2012"). Everything else is a boundary, "_" and digits beside a
+    letter included: "Smith" is found in "Aroha_Smith_2026-11-03" and in
+    "Smith2" (audit of 7 Dec 2026, M1: "_" and digits used to count as part
+    of the word, and a title is the imported file's name by default).
+
+    The phrase's own words match with any run of spaces or punctuation
+    between them, whatever was typed there: "Aroha Smith" is found in
+    "Aroha_Smith", "Aroha.Smith", "Aroha-Smith" and "Aroha, Smith", and
+    "O'Brien" with either apostrophe. Punctuation typed at the very start
+    or end of a phrase must be there as typed."""
+    pieces = re.split(r"([\W_]+)", phrase)     # words at even places, what separates them at odd
+    out = []
+    for i, piece in enumerate(pieces):
+        if i % 2 == 0:
+            out.append(re.escape(piece))
+        elif pieces[i - 1] and pieces[i + 1]:
+            out.append(_BETWEEN)
+        else:                                  # before the first word or after the last
+            out.append(r"\s+".join(re.escape(part) for part in piece.split(" ")))
+
+    def edge(ch, look):
+        kind = next((k for k in (_LETTER, r"\d") if re.match(k, ch)), None)
+        return f"(?{look}{kind})" if kind else ""
+    return edge(phrase[0], "<!") + "".join(out) + edge(phrase[-1], "!")
+
+
+class _Redactor:
+    """Redacts every match of every phrase in a text (see _phrase_pattern
+    for what matches), even where two overlap ("call John" and "John Smith"
+    in "call John Smith"), or where one phrase's matches overlap ("na na" in
+    "na na na"): their spans are merged and each merged span becomes one
+    marker, so no part of a phrase is left showing (#561 review: a joined
+    line can bring such phrases together). Calling it returns the text and
+    the number of markers. It also keeps, for each phrase, how many places
+    it was found in (found()), so a phrase that matched nothing can be
+    shown: a place where two phrases overlap counts for both."""
+
+    def __init__(self, phrases):
+        self.phrases = [p for p in (_one_line(p) for p in phrases) if p]   # also ones saved before
+        self.counts = [0] * len(self.phrases)
+        words = [_phrase_pattern(p) for p in self.phrases]
+        # A lookahead finds a match at every start position, overlapping ones too.
+        self._patterns = [re.compile("(?=(" + w + "))", re.IGNORECASE) for w in words]
+        # One combined pattern finds a match in a text exactly when some phrase
+        # matches in it, and quickly: a text it finds nothing in is left as it is.
+        self._any = re.compile("|".join(words), re.IGNORECASE) if words else None
+
+    def __call__(self, text, tally=True):
+        """tally=False: a second pass over text already counted (the file
+        name), which must not add to found()."""
+        if self._any is None or not self._any.search(text):
             return text, 0
-        spans = sorted((m.start(1), m.end(1)) for pat in patterns
-                       for m in pat.finditer(text) if m.end(1) > m.start(1))
-        merged = []
-        for start, end in spans:
-            if merged and start <= merged[-1][1]:
-                merged[-1][1] = max(merged[-1][1], end)
-            else:
-                merged.append([start, end])
+        spans = []
+        for i, pat in enumerate(self._patterns):
+            own = _merged((m.start(1), m.end(1)) for m in pat.finditer(text)
+                          if m.end(1) > m.start(1))
+            if tally:
+                self.counts[i] += len(own)
+            spans += own
+        merged = _merged(spans)
         out, at = [], 0
         for start, end in merged:
             out += [text[at:start], REDACTED]
             at = end
         return "".join(out) + text[at:], len(merged)
-    return redact
+
+    def found(self):
+        """Each phrase, in the order saved, with the number of places it was
+        found in so far."""
+        return [{"phrase": p, "count": n}
+                for p, n in zip(self.phrases, self.counts, strict=True)]
+
+
+def _merged(spans):
+    """Spans in order, with any that overlap or touch joined into one."""
+    merged: list[list[int]] = []
+    for start, end in sorted(spans):
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _redactor(phrases):
+    """A _Redactor for these phrases."""
+    return _Redactor(phrases)
 
 
 def _stamp(t):
@@ -576,17 +657,16 @@ def _pseudonyms(view, rows, omitted):
     return out
 
 
-_APOSTROPHES = "'’"
-
-
 def _name_replacer(names, pseudo):
     """Replaces every name each speaker has had (see speaker_names.given_names)
     with that speaker's pseudonym wherever the full name appears: whole words,
-    any spacing, either apostrophe, ignoring case, longest name first. Names
-    are compared after the same NFKC normalisation as the text. Each name has
-    its own group, so a match can only ever become a pseudonym. Default
-    "Speaker N" names are left alone (they identify no one); if two speakers
-    share a name, the first one's pseudonym is used."""
+    any spaces or punctuation between them (either apostrophe, and
+    "Aroha_Smith" in a title), ignoring case, longest name first: what
+    _phrase_pattern matches. Names are compared after the same NFKC
+    normalisation as the text. Each name has its own group, so a match can
+    only ever become a pseudonym. Default "Speaker N" names are left alone
+    (they identify no one); if two speakers share a name, the first one's
+    pseudonym is used."""
     entries = {}
     for lbl, alias in pseudo.items():
         for name in names.get(lbl, []):
@@ -596,14 +676,10 @@ def _name_replacer(names, pseudo):
                 entries[n] = alias
     if not entries:
         return lambda text: text
-
-    def word(w):
-        return "".join(f"[{_APOSTROPHES}]" if ch in _APOSTROPHES else re.escape(ch) for ch in w)
     order = sorted(entries, key=len, reverse=True)
-    parts = [f"(?P<n{i}>" + r"\s+".join(word(w) for w in n.split()) + ")"
-             for i, n in enumerate(order)]
+    parts = [f"(?P<n{i}>{_phrase_pattern(n)})" for i, n in enumerate(order)]
     alias = {f"n{i}": entries[n] for i, n in enumerate(order)}
-    pattern = re.compile(r"(?<!\w)(?:" + "|".join(parts) + r")(?!\w)", re.IGNORECASE)
+    pattern = re.compile("|".join(parts), re.IGNORECASE)
     return lambda text: pattern.sub(lambda m: alias[m.lastgroup], text)
 
 
@@ -708,6 +784,10 @@ def _build(store, mid, template, anonymise, title_in_name):
     texts = {"combined": combined, "prompt_only": prompt_only, "markdown": markdown}
     return {**texts, "chars": len(combined), "long": len(combined) > LONG_CHARS,
             "omitted": skipped, "redactions": count, "anonymised": bool(anonymise),
+            # Each phrase and how many places it was found in (the heading,
+            # the speaker names and the text), for the page: one found
+            # nowhere redacted nothing. Content: never logged or recorded.
+            "redaction_matches": redact.found(),
             "digests": {k: digest(t) for k, t in texts.items()},
             "template": {"id": template["id"], "title": template["title"],
                          "version": template["version"]},
@@ -721,8 +801,8 @@ def _redacted_filename(title, created_at, redact):
     "A/B"), then again once those characters are spaces (a title
     "Aroha/Smith" with "Aroha Smith" redacted), so neither form reaches the
     name. Not counted: the heading's redactions are the ones reported."""
-    text, _ = redact(_one_line(title))
-    text, _ = redact(_name_text(text))
+    text, _ = redact(_one_line(title), tally=False)
+    text, _ = redact(_name_text(text), tally=False)
     return title_filename(text, created_at)
 
 

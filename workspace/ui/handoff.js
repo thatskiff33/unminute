@@ -30,6 +30,7 @@ async function openHandoff() {
   for (const id of ["ho-preview", "ho-info", "ho-redactions"]) {
     if ($(id).tagName === "TEXTAREA") $(id).value = ""; else $(id).textContent = "";
   }
+  showRedactionMatches(null);
   $("ho-passages").replaceChildren();
   clearErrorsIn("view-handoff");                  // errors belong to the visit they came from
   $("ho-left-out").textContent = "";
@@ -65,6 +66,24 @@ function renderTemplateSelect() {
   sel.value = handoffState.template;
 }
 
+// How often each word or phrase to redact was found in this hand off (the
+// preview's redaction_matches): one found nowhere redacted nothing, and the
+// page says so under the list. Text only; nothing while there is no preview.
+function showRedactionMatches(p) {
+  const all = (p && p.redaction_matches) || [];
+  const list = (items, text) => {
+    const shown = items.slice(0, 20).map(text);
+    if (items.length > shown.length) shown.push(`${items.length - shown.length} more`);
+    return shown.join(", ");
+  };
+  const missed = all.filter((m) => !m.count), found = all.filter((m) => m.count);
+  const parts = [
+    missed.length ? `Not found, so nothing was redacted for: ${list(missed, (m) => `"${m.phrase}"`)}.` : null,
+    found.length ? `Found: ${list(found, (m) => `"${m.phrase}" in ${plural(m.count, "place")}`)}.` : null];
+  $("ho-matches").textContent = parts.filter(Boolean).join(" ");
+  $("ho-matches").hidden = !all.length;
+}
+
 function setHandoffButtons() {
   const ready = !!handoffState.preview && !handoffState.dirty;
   for (const id of ["ho-open", "ho-copy", "ho-copy-prompt", "ho-save"]) $(id).disabled = !ready;
@@ -80,6 +99,7 @@ async function renderHandoffPreview() {
   catch (err) {
     if (generation !== handoffState.generation) return;
     $("ho-preview").textContent = "";
+    showRedactionMatches(null);
     handoffFailed(err, "ho-preview-pane");
     return;
   }
@@ -89,6 +109,7 @@ async function renderHandoffPreview() {
   layoutHandoff(p.assistant);
   setHandoffButtons();
   $("ho-preview").textContent = p.combined;
+  showRedactionMatches(p);
   const total = handoffState.total;
   const d = state.detail;
   const parts = [d ? lengthWord(d.duration_s) : null,

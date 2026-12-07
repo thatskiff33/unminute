@@ -11,6 +11,8 @@
 # ASSISTANT_PAUSE_S and ASSISTANT_WITHHELD, and the policy thread that runs
 # the clipboard clears.
 
+import os
+import secrets
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -24,6 +26,15 @@ if TYPE_CHECKING:                      # the type check only (tools/type_check.p
 
     from workspace import audit, diag, policy
     from workspace.store import Store
+
+# A policy clipboard clear (ClipboardClearMinutes) that finds the clipboard
+# held by another program: how many times it is tried in all (each try
+# itself waits up to a second for the clipboard, clipboard._open), how long
+# the policy thread waits between tries, and how many tries a clear still
+# pending gets when the app closes, one straight after the other.
+CLIPBOARD_CLEAR_TRIES = 6
+CLIPBOARD_RETRY_S = 10.0
+CLIPBOARD_CLOSE_TRIES = 2
 
 
 class HandoffMixin:
@@ -207,20 +218,41 @@ class HandoffMixin:
         counts time asleep (a plain timer's wait does not, so it would clear
         late after sleep). Pending clears also run when the app closes."""
         with self._clipboard_lock:
-            self._clipboard_clears.append((self._clock() + delay_s, sequence))
+            self._clipboard_clears.append(
+                (self._clock() + delay_s, sequence, CLIPBOARD_CLEAR_TRIES))
         self._policy_wake.set()
 
     def _run_clipboard_clears(self, everything=False):
+        """Run the clears that are due (everything: all of them, at close).
+        A clear that finds the clipboard held by another program is tried
+        again (audit of 7 Dec 2026, L26: it used to be dropped, so the copy
+        outlived ClipboardClearMinutes): by the policy thread
+        CLIPBOARD_RETRY_S later, up to CLIPBOARD_CLEAR_TRIES tries in all; at
+        close, when there is no later, straight away, up to
+        CLIPBOARD_CLOSE_TRIES. After the last try the copy stays, as without
+        the policy. Every try is clipboard.clear_if_unchanged of the same
+        copy, so something copied since is never touched."""
         now = self._clock()
         with self._clipboard_lock:
-            due = [s for t, s in self._clipboard_clears if everything or t <= now]
+            due = [c for c in self._clipboard_clears if everything or c[0] <= now]
             self._clipboard_clears = [] if everything else [
-                (t, s) for t, s in self._clipboard_clears if t > now]
-        for sequence in due:
-            try:
-                clipboard.clear_if_unchanged(sequence)
-            except clipboard.ClipboardError:
-                pass                    # busy: the copy stays, as without the policy
+                c for c in self._clipboard_clears if c[0] > now]
+        again = []
+        for _, sequence, tries in due:
+            if everything:
+                tries = min(tries, CLIPBOARD_CLOSE_TRIES)
+            while tries > 0:
+                try:
+                    clipboard.clear_if_unchanged(sequence)
+                    break
+                except clipboard.ClipboardError:        # busy
+                    tries -= 1
+                    if tries and not everything:
+                        again.append((now + CLIPBOARD_RETRY_S, sequence, tries))
+                        break
+        if again:
+            with self._clipboard_lock:
+                self._clipboard_clears += again
 
     def _flush_clipboard_clears(self):
         self._run_clipboard_clears(everything=True)
@@ -235,7 +267,8 @@ class HandoffMixin:
         """Write the Markdown to a file the user chose in the save dialog. The
         app keeps no record of it; the user files or deletes it. ".md" is
         appended (never substituted) when missing, and a file the dialog did
-        not ask about is never overwritten."""
+        not ask about is never overwritten. The file appears complete or
+        not at all."""
         from workspace.safe_paths import check_raw
         out = self._checked(mid, tid, "markdown", expected, anonymise)
         try:
@@ -247,11 +280,30 @@ class HandoffMixin:
             target = target.with_name(target.name + ".md")
             if target.exists():
                 raise WorkspaceError(f"{target.name} already exists. Choose another name.")
+        # Written whole or not at all (audit of 7 Dec 2026, L29): to a
+        # temporary file beside it, flushed, then swapped in. A write that
+        # fails part-way (a full disk) leaves no partial plain-text file
+        # under the chosen name, and a file being replaced stays as it was.
+        # The temporary file is removed on every failure; its name is not
+        # taken from the title.
+        tmp = target.with_name(f"unminute-{secrets.token_hex(4)}.tmp")
+        made = False
         try:
-            with open(target, "w", encoding="utf-8", newline="\n") as f:
+            with open(tmp, "x", encoding="utf-8", newline="\n") as f:     # never an existing file
+                made = True
                 f.write(out["markdown"])
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, target)
+            made = False
         except OSError as exc:
             reason = exc.strerror or "file error"
             raise WorkspaceError(f"Could not save the file: {reason}.") from exc
+        finally:
+            if made:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
         self._record_handoff("handoff_saved", mid, out)
         return {"chars": len(out["markdown"]), "name": target.name}

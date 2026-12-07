@@ -252,6 +252,151 @@ class HandoffTests(unittest.TestCase):
         self.assertEqual((f"{R} and {R}", 2), redact("John Smith and call  john"))
         self.assertEqual(("Johnson called.", 0), redact("Johnson called."))
 
+    def test_redaction_is_refused_only_inside_a_word_or_a_number(self):
+        # Audit of 7 Dec 2026, M1: "_" and digits counted as part of a word,
+        # so "Smith" was left showing in "Aroha_Smith_2026-11-03" (a title
+        # is the imported file's name unless the user changes it) and in
+        # "Smith2". Only a letter beside a letter, or a digit beside a digit,
+        # refuses a match now.
+        R = handoff.REDACTED
+        redact = handoff._redactor(["Smith"])
+        for text, want in (("Aroha_Smith_2026-11-03", f"Aroha_{R}_2026-11-03"),
+                           ("Smith2 and 2Smith", f"{R}2 and 2{R}"),
+                           ("Aroha-Smith", f"Aroha-{R}"),
+                           ("a.smith.b", f"a.{R}.b"),
+                           ("_SMITH_ (smith) smith's", f"_{R}_ ({R}) {R}'s")):
+            self.assertEqual((want, want.count(R)), redact(text), text)
+        for text in ("Smithson", "Blacksmith", "Goldsmiths", "Smith\u00e9", "\u00c5smith"):
+            self.assertEqual((text, 0), redact(text))           # inside a longer word
+        redact = handoff._redactor(["Zo\u00eb", "Ng\u0101", "12", "Q4"])
+        self.assertEqual((f"{R}_notes, {R}2, ZO\u00cbLLE", 2),
+                         redact("Zo\u00eb_notes, zo\u00eb2, ZO\u00cbLLE"))
+        self.assertEqual(("Ng\u0101ti", 0), redact("Ng\u0101ti"))
+        # A phrase that starts or ends with a digit is not found inside a
+        # longer number, as before.
+        self.assertEqual((f"2012, Q42, {R}th, {R}_{R}", 3), redact("2012, Q42, 12th, q4_12"))
+
+    def test_a_phrase_matches_whatever_separates_its_words(self):
+        # M1: "Aroha Smith" must be found in "Aroha_Smith", "Aroha.Smith" and
+        # "Aroha-Smith" (file names, and a full stop or comma the engine put
+        # between two names), and a phrase typed with punctuation in it is
+        # found where spaces stand instead.
+        R = handoff.REDACTED
+        redact = handoff._redactor(["Aroha Smith", "O'Brien", "Hartley-Smith"])
+        for text in ("Aroha_Smith", "Aroha.Smith", "aroha-smith", "Aroha/Smith", "Aroha,  Smith",
+                     "AROHA \u2013 SMITH", "O\u2019Brien", "O Brien", "o'brien", "Hartley_Smith",
+                     "Hartley Smith", "hartley-smith"):
+            self.assertEqual((f"x {R}_2026", 1), redact(f"x {text}_2026"), text)
+        for text in ("ArohaSmith", "Aroha and Smith", "Aroha Smithson", "Aroha 2 Smith",
+                     "OBrien", "Hartley"):
+            self.assertEqual((text, 0), redact(text))
+        # Punctuation typed at the start or end of a phrase is part of it.
+        redact = handoff._redactor(["Smith Ltd.", "(draft)"])
+        self.assertEqual((f"{R} paid; Smith Ltd paid; {R}", 2),
+                         redact("Smith_Ltd. paid; Smith Ltd paid; (DRAFT)"))
+
+    def test_a_name_joined_in_the_title_is_redacted_in_the_heading_and_file_name(self):
+        # M1, end to end: the heading and the suggested file name come from
+        # the one build(), with the same redaction as the text.
+        self.review()
+        minutes = self.templates.get("minutes")
+        for title, phrases, shown in (
+                ("Aroha_Smith_2026-11-03", ["Smith"], "Aroha_[redacted]_2026-11-03"),
+                ("Aroha_Smith_2026-11-03", ["aroha smith"], "[redacted]_2026-11-03"),
+                ("Smith2 notes.v2", ["smith"], "[redacted]2 notes.v2"),
+                ("Aroha.Smith-review", ["Aroha Smith"], "[redacted]-review")):
+            self.store.rename_meeting(self.mid, title)
+            handoff.set_options(self.store, self.mid, [], phrases)
+            out = handoff.build(self.store, self.mid, minutes, title_in_name=True)
+            self.assertTrue(transcript_body(out["markdown"]).startswith(f"# {shown}\n"), title)
+            self.assertTrue(out["filename"].startswith(shown + " "), out["filename"])
+            for text in (out["combined"], out["markdown"], out["prompt_only"], out["filename"]):
+                self.assertNotIn("smith", text.casefold(), title)
+        # A character a file name refuses stood between the words: the heading
+        # is redacted now too, not only the file name (PR #542).
+        self.store.rename_meeting(self.mid, "Aroha/Smith review")
+        out = handoff.build(self.store, self.mid, minutes, title_in_name=True)
+        self.assertTrue(transcript_body(out["markdown"]).startswith("# [redacted] review\n"))
+        self.assertTrue(out["filename"].startswith("[redacted] review "))
+
+    def test_replaced_names_are_found_joined_too(self):
+        # The same boundaries for Replace names (M1): a speaker's full name in
+        # a title such as "Aroha_Smith_2026-11-03" is replaced as well.
+        rename = handoff._name_replacer({"A": ["Aroha Smith"], "B": ["Ben"]},
+                                        {"A": "Speaker 1", "B": "Speaker 2"})
+        self.assertEqual("Speaker 1_2026-11-03, Speaker 1 and Speaker 2_notes; Aroha Smithson, "
+                         "Benny",
+                         rename("Aroha_Smith_2026-11-03, aroha-smith and Ben_notes; Aroha "
+                                "Smithson, Benny"))
+        self.review()
+        self.store.rename_meeting(self.mid, "Aroha_Smith_2026-11-03")
+        out = handoff.build(self.store, self.mid, self.templates.get("minutes"), True)
+        self.assertTrue(transcript_body(out["markdown"]).startswith("# Speaker 1_2026-11-03\n"))
+        self.assertNotIn("smith", out["combined"].casefold())
+
+    def test_each_phrase_reports_how_often_it_was_found(self):
+        # M1: a phrase that matched nothing is visible, not silent.
+        self.review()
+        handoff.set_options(self.store, self.mid, [], ["aroha", "40,000 dollars", "Hemi"])
+        minutes = self.templates.get("minutes")
+        out = self.build()
+        # "aroha": the title, the speaker's name (once) and one passage.
+        self.assertEqual(out["redaction_matches"],
+                         [{"phrase": "aroha", "count": 3},
+                          {"phrase": "40,000 dollars", "count": 1},
+                          {"phrase": "Hemi", "count": 0}])
+        self.assertEqual(out["redactions"], 4)
+        # The file name's own passes are not counted again.
+        named = handoff.build(self.store, self.mid, minutes, title_in_name=True)
+        self.assertEqual(named["redaction_matches"], out["redaction_matches"])
+        # Names replaced: the speaker's name is a label, not redacted text.
+        anon = handoff.build(self.store, self.mid, minutes, True)
+        self.assertEqual(anon["redaction_matches"][0], {"phrase": "aroha", "count": 2})
+        # Overlapping phrases make one marker, and each is counted as found.
+        self.edit(3, "We will call John Smith, na na na.")
+        handoff.set_options(self.store, self.mid, [], ["call John", "John Smith", "na na"])
+        out = self.build()
+        self.assertEqual(out["redactions"], 2)
+        self.assertEqual([m["count"] for m in out["redaction_matches"]], [1, 1, 1])
+        handoff.set_options(self.store, self.mid, [], [])
+        self.assertEqual(self.build()["redaction_matches"], [])
+
+    def test_an_over_long_phrase_is_refused_not_cut(self):
+        # M1 (related): a phrase over 200 characters was cut to 200 without
+        # a word, so what was redacted was not what was typed.
+        self.review()
+        limit = handoff.MAX_REDACTION_CHARS
+        handoff.set_options(self.store, self.mid, [], ["kept"])
+        for phrase in ("x" * (limit + 1), "a b " * limit, "\ufb01" * limit):  # one grows in NFKC
+            with self.assertRaisesRegex(HandoffError, f"up to {limit} characters"):
+                handoff.set_options(self.store, self.mid, [], ["fine", phrase])
+        self.assertEqual(handoff.options(self.store, self.mid)["redactions"], ["kept"])
+        whole = "y" * limit
+        handoff.set_options(self.store, self.mid, [], [whole])
+        self.assertEqual(handoff.options(self.store, self.mid)["redactions"], [whole])
+
+    def test_the_redaction_list_is_capped_before_any_work(self):
+        # Audit L5: the list was normalised and de-duplicated (comparing each
+        # phrase with every phrase before it) before its length was checked.
+        self.review()
+        most = handoff.MAX_REDACTIONS
+        handoff.set_options(self.store, self.mid, [], ["kept"])
+        with mock.patch.object(handoff, "_one_line", wraps=handoff._one_line) as normalised:
+            with self.assertRaisesRegex(HandoffError, f"Up to {most} words"):
+                handoff.set_options(self.store, self.mid, [],
+                                    ["a"] * (handoff.MAX_REDACTION_LINES + 1))
+            normalised.assert_not_called()
+            with self.assertRaisesRegex(HandoffError, f"Up to {most} words"):
+                handoff.set_options(self.store, self.mid, [],
+                                    [f"p{i}" for i in range(handoff.MAX_REDACTION_LINES)])
+            self.assertEqual(normalised.call_count, most + 1)     # stopped at the first too many
+        self.assertEqual(handoff.options(self.store, self.mid)["redactions"], ["kept"])
+        # Repeats and blank lines do not count towards the limit, as before.
+        phrases = [f"p{i}" for i in range(most)]
+        handoff.set_options(self.store, self.mid, [],
+                            phrases + ["P7 ", "", "  p9", "\u200b"] + phrases)
+        self.assertEqual(handoff.options(self.store, self.mid)["redactions"], phrases)
+
     def test_omissions_are_limited_to_this_meeting(self):
         self.review()
         handoff.set_options(self.store, self.mid, [self.ids[0], 10**9], [])
@@ -937,6 +1082,184 @@ class WorkspaceTemplatesTests(unittest.TestCase):
                 self.assertEqual([path.name], [p.name for p in self.root.iterdir()
                                                if p.name.startswith("templates")])
                 self.assertNotIn("templates_unreadable", self.events(ws))
+
+
+class HalfWritten:
+    """A file that stores half of what it is given, then fails as a full
+    disk does."""
+
+    def __init__(self, real):
+        self.real = real
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.real.close()
+        return False
+
+    def __getattr__(self, name):
+        return getattr(self.real, name)
+
+    def write(self, text):
+        self.real.write(text[:len(text) // 2])
+        self.real.flush()
+        raise OSError(28, "No space left on device")
+
+
+@unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
+class SaveTests(unittest.TestCase):
+    """Save Markdown writes the whole file or nothing (audit of 7 Dec 2026,
+    L29): a write that failed part-way used to leave a partial plain-text
+    file under the chosen name."""
+
+    def setUp(self):
+        from workspace.app import Workspace
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name) / "chosen"
+        self.folder.mkdir()
+        self.ws = Workspace(Path(self.tmp.name) / "ws", Path(self.tmp.name) / "models",
+                            start=False, battery=False, protector=keyprotect.TestProtector())
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.ws.close)
+        self.out = {"markdown": "# Board meeting\n\nKia ora koutou.\n" * 40,
+                    "template": {"id": "minutes"}, "anonymised": False, "omitted": 0,
+                    "redactions": 0}
+        for patch in (mock.patch.object(self.ws, "_checked", return_value=self.out),
+                      mock.patch.object(self.ws, "_record_handoff")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def save(self, name):
+        return self.ws.save_handoff_to("m" * 32, "minutes", str(self.folder / name), "digest")
+
+    def names(self):
+        return sorted(p.name for p in self.folder.iterdir())
+
+    def failing(self, name):
+        from workspace.app import WorkspaceError
+        with self.assertRaisesRegex(WorkspaceError,
+                                    r"^Could not save the file: No space left on device\.$"):
+            with mock.patch("workspace.handoff_ws.open", create=True,
+                            side_effect=lambda *a, **kw: HalfWritten(open(*a, **kw))):
+                self.save(name)
+        self.ws._record_handoff.assert_not_called()         # nothing left the app
+
+    def test_a_save_writes_the_whole_file_and_nothing_else(self):
+        saved = self.save("notes.md")
+        self.assertEqual(saved, {"chars": len(self.out["markdown"]), "name": "notes.md"})
+        self.assertEqual((self.folder / "notes.md").read_bytes(),
+                         self.out["markdown"].encode("utf-8"))           # line feeds kept
+        self.assertEqual(self.names(), ["notes.md"])
+        self.ws._record_handoff.assert_called_once_with("handoff_saved", "m" * 32, self.out)
+        # The dialog asked before this name was chosen again: it is replaced.
+        (self.folder / "notes.md").write_text("an earlier save", encoding="utf-8")
+        self.save("notes.md")
+        self.assertEqual((self.folder / "notes.md").read_bytes(),
+                         self.out["markdown"].encode("utf-8"))
+        self.assertEqual(self.names(), ["notes.md"])
+
+    def test_a_write_that_fails_part_way_leaves_no_file(self):
+        self.failing("notes.md")
+        self.assertEqual(self.names(), [])                  # no partial file, no temporary one
+
+    def test_a_write_that_fails_part_way_keeps_the_file_it_was_replacing(self):
+        (self.folder / "notes.md").write_text("an earlier save", encoding="utf-8")
+        self.failing("notes.md")
+        self.assertEqual((self.folder / "notes.md").read_text(encoding="utf-8"),
+                         "an earlier save")
+        self.assertEqual(self.names(), ["notes.md"])
+
+    def test_a_file_that_cannot_be_put_in_place_leaves_no_temporary_file(self):
+        from workspace import handoff_ws
+        from workspace.app import WorkspaceError
+        (self.folder / "notes.md").write_text("open in another program", encoding="utf-8")
+        with mock.patch.object(handoff_ws.os, "replace",
+                               side_effect=PermissionError(13, "Permission denied")):
+            with self.assertRaisesRegex(WorkspaceError,
+                                        r"^Could not save the file: Permission denied\.$"):
+                self.save("notes.md")
+        self.assertEqual((self.folder / "notes.md").read_text(encoding="utf-8"),
+                         "open in another program")
+        self.assertEqual(self.names(), ["notes.md"])
+        self.ws._record_handoff.assert_not_called()
+
+    def test_md_is_appended_and_never_replaces_a_file_not_asked_about(self):
+        from workspace.app import WorkspaceError
+        self.assertEqual(self.save("plan v1.2")["name"], "plan v1.2.md")
+        with self.assertRaisesRegex(WorkspaceError, "already exists"):
+            self.save("plan v1.2")
+        self.assertEqual(self.names(), ["plan v1.2.md"])
+
+
+# The page's own showRedactionMatches (workspace/ui/handoff.js), run in
+# Node.js with the page's real scripts loaded (tests/page_scripts.py run).
+# The element stands in for #ho-matches: it takes text only, and anything
+# written to it as markup stops the run.
+MATCHES_PAGE = r"""
+const nodes = {};
+document = { getElementById: (id) => (nodes[id] = nodes[id] || {
+  id, textContent: "", hidden: true,
+  set innerHTML(v) { throw new Error("markup written to " + id); } }) };
+const seen = {};
+const given = (name, preview) => {
+  showRedactionMatches(preview);
+  seen[name] = [$("ho-matches").textContent, $("ho-matches").hidden];
+};
+given("mixed", { redaction_matches: [{ phrase: "aroha", count: 3 },
+                                     { phrase: "40,000 dollars", count: 1 },
+                                     { phrase: "Hemi", count: 0 }] });
+given("found", { redaction_matches: [{ phrase: "aroha", count: 2 }] });
+given("markup", { redaction_matches: [{ phrase: "<img src=x onerror=alert(1)>", count: 0 }] });
+given("many", { redaction_matches: Array.from({ length: 25 },
+                                              (_, i) => ({ phrase: "p" + i, count: 0 })) });
+given("none", { redaction_matches: [] });
+given("mixed again", { redaction_matches: [{ phrase: "Hemi", count: 0 }] });
+given("no preview", null);
+given("older bridge", { combined: "text" });
+console.log(JSON.stringify(seen));
+"""
+
+
+class RedactionMatchesPageTests(unittest.TestCase):
+    """Audit of 7 Dec 2026, M1: the Hand off page says how often each word
+    or phrase to redact was found, so one that matched nothing is not
+    silent."""
+
+    def test_the_page_says_what_each_phrase_matched(self):
+        import page_scripts
+        seen = page_scripts.run(MATCHES_PAGE)
+        self.assertEqual(seen["mixed"], [
+            'Not found, so nothing was redacted for: "Hemi". '
+            'Found: "aroha" in 3 places, "40,000 dollars" in 1 place.', False])
+        self.assertEqual(seen["found"], ['Found: "aroha" in 2 places.', False])
+        # Shown as text, whatever the phrase holds.
+        self.assertEqual(seen["markup"], [
+            'Not found, so nothing was redacted for: "<img src=x onerror=alert(1)>".', False])
+        listed = ", ".join(f'"p{i}"' for i in range(20))
+        self.assertEqual(seen["many"],
+                         [f"Not found, so nothing was redacted for: {listed}, 5 more.", False])
+        # Nothing to redact, no preview (another meeting is loading, or the
+        # preview failed), or a preview without the counts: nothing is left
+        # showing from before.
+        for name in ("none", "no preview", "older bridge"):
+            self.assertEqual(seen[name], ["", True], name)
+        self.assertEqual(seen["mixed again"][1], False)
+
+    def test_the_preview_clears_and_fills_the_line(self):
+        # Cleared when the page opens for a meeting and when a preview fails;
+        # filled from the preview that is shown.
+        import page_scripts
+        opening = page_scripts.function_text("openHandoff")
+        preview = page_scripts.function_text("renderHandoffPreview")
+        self.assertIn("showRedactionMatches(null);", opening)
+        self.assertEqual(preview.count("showRedactionMatches(null);"), 1)
+        self.assertEqual(preview.count("showRedactionMatches(p);"), 1)
+        self.assertLess(preview.index("showRedactionMatches(null);"),
+                        preview.index("showRedactionMatches(p);"))
+        page = (Path(__file__).resolve().parents[1] / "workspace" / "ui"
+                / "index.html").read_text(encoding="utf-8")
+        self.assertEqual(page.count('<div id="ho-matches" class="ho-note" hidden></div>'), 1)
 
 
 if __name__ == "__main__":
