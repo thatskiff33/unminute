@@ -31,8 +31,9 @@ BeforeAll {
     # A synthetic package zip, Unminute-<version>.zip with its .sha256 file, as the
     # build makes one: version.json (with the storage format, unless $Schema is 0),
     # the uninstaller, the icon, a stand-in runtime and package-manifest.json.
-    # $Break: "hash" lists a wrong SHA-256 for one file.
-    function New-TestZip([string]$Version, [int]$Schema = 2, [string]$Break = "") {
+    # $Break: "hash" lists a wrong SHA-256 for one file. $Note: more text for one
+    # file, so the same version built again has other bytes and another manifest.
+    function New-TestZip([string]$Version, [int]$Schema = 2, [string]$Break = "", [string]$Note = "") {
         $build = New-TestFolder "b"
         $folder = Join-Path $build "Unminute-$Version"
         $info = [ordered]@{ name = "Unminute"; version = $Version }
@@ -41,7 +42,7 @@ BeforeAll {
             "version.json" = ($info | ConvertTo-Json)
             "uninstall.ps1" = "# the uninstaller of $Version"
             "app/unminute.ico" = "icon"
-            "app/workspace/__main__.py" = "# $Version"
+            "app/workspace/__main__.py" = "# $Version$Note"
             "runtime/pythonw.exe" = "synthetic $Version"
         }
         $manifest = [ordered]@{}
@@ -113,6 +114,12 @@ Describe "install.ps1 -Machine" {
         }
 
         function Get-Current { return (Split-Path -Leaf (Get-LinkTarget (Join-Path $script:Root "current"))) }
+
+        # The script's own Move-RecordFile and Set-InheritedOnly under second names, taken
+        # before any stand-in, so a test can stand either in with "something first, or
+        # after, and the real function" (the record tests below).
+        Set-Item -Path function:Move-RecordFileAsWritten -Value (Get-Command Move-RecordFile).ScriptBlock
+        Set-Item -Path function:Set-InheritedOnlyAsWritten -Value (Get-Command Set-InheritedOnly).ScriptBlock
     }
 
     BeforeEach {
@@ -246,7 +253,12 @@ Describe "install.ps1 -Machine" {
             $entry = Get-ItemProperty -LiteralPath $script:RegPath
             $entry.DisplayVersion | Should -BeExactly "1.0.0"
             $entry.InstallLocation | Should -BeExactly $script:Root
-            $entry.UninstallString | Should -BeExactly "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\uninstall.ps1`" -Machine"
+            # Windows PowerShell by its full path under the system folder, never a bare
+            # name looked up on PATH (audit of 312d9a73, L19).
+            $windowsPowerShell = Join-Path ([Environment]::SystemDirectory) "WindowsPowerShell\v1.0\powershell.exe"
+            [IO.Path]::IsPathRooted($windowsPowerShell) | Should -BeTrue
+            [IO.File]::Exists($windowsPowerShell) | Should -BeTrue
+            $entry.UninstallString | Should -BeExactly "`"$windowsPowerShell`" -NoProfile -ExecutionPolicy Bypass -File `"$script:Root\uninstall.ps1`" -Machine"
             $entry.QuietUninstallString | Should -BeExactly "$($entry.UninstallString) -Silent"
             $entry.DisplayIcon | Should -BeExactly (Join-Path $script:Root "current\app\unminute.ico")
             $source = Get-ItemProperty -LiteralPath $script:EventPath
@@ -650,6 +662,33 @@ Describe "install.ps1 -Machine" {
             Get-PackageProblem (Join-Path $script:Root "versions\1.0.0") | Should -BeNullOrEmpty
         }
 
+        # Audit of 312d9a73, L17: an installed copy that matches its own manifest is
+        # kept only when that manifest is the package's, byte for byte.
+        It "replaces the same version when the package's manifest differs, though the installed copy matches its own" {
+            Invoke-TestInstall (New-TestZip "1.0.0")
+            $main = Join-Path $script:Root "versions\1.0.0\app\workspace\__main__.py"
+            [IO.File]::ReadAllText($main) | Should -BeExactly "# 1.0.0"
+            Get-PackageProblem (Join-Path $script:Root "versions\1.0.0") | Should -BeNullOrEmpty
+            # The same version built again with one file changed.
+            Invoke-TestInstall (New-TestZip "1.0.0" -Note " rebuilt")
+            [IO.File]::ReadAllText($main) | Should -BeExactly "# 1.0.0 rebuilt"
+            Get-PackageProblem (Join-Path $script:Root "versions\1.0.0") | Should -BeNullOrEmpty
+            Get-Current | Should -BeExactly "1.0.0"
+            (Get-Record).slots."1.0.0".seq | Should -Be 1
+        }
+
+        It "compares the two manifests byte for byte, and a missing one is never the same" {
+            $one = New-TestFolder "m"; $two = New-TestFolder "m"; $none = New-TestFolder "m"
+            [IO.File]::WriteAllText((Join-Path $one "package-manifest.json"), '{"a": [1, "00"]}')
+            [IO.File]::WriteAllText((Join-Path $two "package-manifest.json"), '{"a": [1, "00"]}')
+            Test-SameManifest $one $two | Should -BeTrue
+            [IO.File]::WriteAllText((Join-Path $two "package-manifest.json"), '{"a": [1, "00"] }')
+            Test-SameManifest $one $two | Should -BeFalse
+            Test-SameManifest $one $none | Should -BeFalse
+            Test-SameManifest $none $one | Should -BeFalse
+            Test-SameManifest $none $none | Should -BeFalse
+        }
+
         It "puts right a switch that stopped part way, from current.json, removing links only as links" {
             Invoke-TestInstall (New-TestZip "1.0.0")
             Invoke-TestInstall (New-TestZip "2.0.0")
@@ -818,12 +857,63 @@ Describe "install.ps1 -Machine" {
             (Get-Record).block_runtime_network | Should -BeTrue
         }
 
-        It "reaches no firewall rule, and records no choice, when it was never made" {
+        # Since the audit of 312d9a73 (M5) a run without the choice reads the group, once,
+        # to see whether rules are already there; it still adds, changes and removes none.
+        It "adds, changes and removes no firewall rule, and records no choice, when it was never made" {
             Invoke-TestInstall (New-TestZip "1.0.0")
             Invoke-TestInstall (New-TestZip "1.1.0")
-            Should -Invoke Get-RuntimeRule -Times 0 -Exactly
+            Should -Invoke Get-RuntimeRule -Times 2 -Exactly
             Should -Invoke Add-RuntimeRule -Times 0 -Exactly
+            Should -Invoke Remove-RuntimeRule -Times 0 -Exactly
             Should -Invoke Get-FirewallProfileState -Times 0 -Exactly
+            @((Get-Record).PSObject.Properties.Name) | Should -Not -Contain "block_runtime_network"
+        }
+
+        # Audit of 312d9a73, M5: rules already in the group count as the choice, so a
+        # record that lost "block_runtime_network" (as a run from before the fix could
+        # leave it) cannot leave a new version unblocked.
+        It "takes rules already in the group as the choice when the record has lost it: <Label>" -TestCases @(
+            @{ Label = "an install"; Kind = "install" }
+            @{ Label = "-Rollback"; Kind = "rollback" }
+            @{ Label = "-RemoveSlot"; Kind = "removeslot" }
+        ) {
+            param($Label, $Kind)
+            $null = $Label
+            Invoke-TestInstall (New-TestZip "1.0.0") @{ BlockRuntimeNetwork = $true }
+            Invoke-TestInstall (New-TestZip "1.1.0") @{ BlockRuntimeNetwork = $false }
+            $file = Join-Path $script:Root "current.json"
+            $record = Get-Record
+            $record.PSObject.Properties.Remove("block_runtime_network")
+            [IO.File]::WriteAllText($file, ($record | ConvertTo-Json -Depth 5))
+            @((Get-Record).PSObject.Properties.Name) | Should -Not -Contain "block_runtime_network"
+            switch ($Kind) {
+                "install" {
+                    Invoke-TestInstall (New-TestZip "1.2.0") @{ BlockRuntimeNetwork = $false }
+                    Get-RuleList | Should -BeExactly "1.1.0 python.exe,1.1.0 pythonw.exe,1.2.0 python.exe,1.2.0 pythonw.exe"
+                    # Before it became current, as with the switch.
+                    @($script:AddedAt | Where-Object { $_ -like "*1.2.0 *" }) | Should -Be @(
+                        "$FirewallGroup 1.2.0 python.exe@1.1.0", "$FirewallGroup 1.2.0 pythonw.exe@1.1.0")
+                }
+                "rollback" {
+                    $script:Rules.Remove("$FirewallGroup 1.0.0 python.exe")
+                    Invoke-TestInstall "" @{ Rollback = $true }
+                    Get-Current | Should -BeExactly "1.0.0"
+                    Get-RuleList | Should -BeExactly "1.0.0 python.exe,1.0.0 pythonw.exe,1.1.0 python.exe,1.1.0 pythonw.exe"
+                }
+                "removeslot" {
+                    Invoke-TestInstall "" @{ RemoveSlot = "1.0.0" }
+                    Get-RuleList | Should -BeExactly "1.1.0 python.exe,1.1.0 pythonw.exe"
+                }
+            }
+            (Get-Record).block_runtime_network | Should -BeTrue
+        }
+
+        It "lets the record alone decide when the group cannot be read and the choice was never made" {
+            Invoke-TestInstall (New-TestZip "1.0.0")
+            Mock Get-RuntimeRule { throw "the service is stopped" }
+            Invoke-TestInstall (New-TestZip "1.1.0")
+            Get-Current | Should -BeExactly "1.1.0"
+            Should -Invoke Add-RuntimeRule -Times 0 -Exactly
             @((Get-Record).PSObject.Properties.Name) | Should -Not -Contain "block_runtime_network"
         }
 
@@ -961,6 +1051,223 @@ Describe "install.ps1 -Machine" {
             $stopped | Should -BeExactly "STOP 2"
             Get-Snapshot $script:Root | Should -BeExactly $before
             Should -Invoke Add-RuntimeRule -Times 0 -Exactly
+        }
+    }
+
+    Context "an install record that is there but cannot be read (audit of 312d9a73, M5)" {
+        # A standard user can read the install folder, so can hold current.json, or a
+        # version's version.json, open with no sharing while an update runs. Before the
+        # fix the run took such a record for a missing one: it dropped the runtime
+        # firewall choice and the previous version, or left a version without rules
+        # that still became current, and exited 0. Windows Firewall is stood in as in
+        # the context above; the wait for a file in use is this context's, 1 second.
+        BeforeEach {
+            $script:Rules = @{}
+            $script:AddedAt = @()
+            $script:Held = $null
+            $script:Stops = @()
+            Mock Stop-Install { $script:Stops += "$Code $Message"; throw "STOP $Code" }
+            Mock Get-RuntimeRule { $copy = @{}; foreach ($k in $script:Rules.Keys) { $copy[$k] = $script:Rules[$k] }; $copy }
+            Mock Add-RuntimeRule {
+                $script:Rules[$Name] = $Program
+                $at = Get-LinkTarget (Join-Path $script:Root "current")
+                $where = if ($at) { Split-Path -Leaf $at } else { "none" }
+                $script:AddedAt += "$Name@$where"
+            }
+            Mock Remove-RuntimeRule { $script:Rules.Remove($Name) }
+            Mock Get-FirewallProfileState {
+                foreach ($name in "Domain", "Private", "Public") {
+                    [pscustomobject]@{ Name = $name; Enabled = "True"; AllowLocalFirewallRules = "NotConfigured" } }
+            }
+            Mock Get-PolicyValue { 0 }
+            Mock Write-Warn { }
+            Set-Variable -Name RecordReadSeconds -Value 1     # this context's wait, read by Read-RecordFile
+
+            function Get-RuleList {
+                return ((@($script:Rules.Keys | ForEach-Object { $_.Substring($FirewallGroup.Length + 1) }) | Sort-Object) -join ",")
+            }
+            # Opens $Path for reading with no sharing, as any account that can read it
+            # may, until Close-Held.
+            function Open-Held([string]$Path) {
+                if (-not $script:Held) {
+                    $script:Held = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+                }
+            }
+            function Close-Held {
+                if ($script:Held) { $script:Held.Dispose(); $script:Held = $null }
+            }
+        }
+
+        AfterEach { Close-Held }
+
+        It "stops (exit 1) with nothing switched when current.json is held open with no sharing during an update, and the next run keeps the choice" {
+            Invoke-TestInstall (New-TestZip "1.0.0") @{ BlockRuntimeNetwork = $true }
+            Invoke-TestInstall (New-TestZip "1.1.0") @{ BlockRuntimeNetwork = $false }
+            $script:RecordFile = Join-Path $script:Root "current.json"
+            $before = [IO.File]::ReadAllText($script:RecordFile)
+            $rules = Get-RuleList
+            # Held from when the run has checked the folder and holds its lock (its look
+            # for a running app), and let go just before the run would write the record:
+            # the timing that made the run before the fix exit 0 with the choice dropped.
+            Mock Get-Process { Open-Held $script:RecordFile }
+            Mock Move-RecordFile { Close-Held; Move-RecordFileAsWritten $Temp $File }
+            try { { Invoke-TestInstall (New-TestZip "1.2.0") @{ BlockRuntimeNetwork = $false } } | Should -Throw "STOP 1" }
+            finally { Close-Held }
+            @($script:Stops).Count | Should -Be 1
+            $script:Stops[0] | Should -BeLike "1 The install record (current.json) is there but could not be read*"
+            Get-Current | Should -BeExactly "1.1.0"
+            [IO.File]::ReadAllText($script:RecordFile) | Should -BeExactly $before
+            (Get-Record).block_runtime_network | Should -BeTrue
+            (Get-Record).previous | Should -BeExactly "1.0.0"
+            Get-Kept | Should -BeExactly "1.0.0,1.1.0"
+            Get-RuleList | Should -BeExactly $rules
+            (Get-ItemProperty -LiteralPath $script:RegPath).DisplayVersion | Should -BeExactly "1.1.0"
+            # With the file free again the update goes through, the choice kept.
+            Mock Get-Process { }
+            Invoke-TestInstall (New-TestZip "1.2.0") @{ BlockRuntimeNetwork = $false }
+            Get-Current | Should -BeExactly "1.2.0"
+            (Get-Record).block_runtime_network | Should -BeTrue
+            (Get-Record).previous | Should -BeExactly "1.1.0"
+            Get-RuleList | Should -BeExactly "1.1.0 python.exe,1.1.0 pythonw.exe,1.2.0 python.exe,1.2.0 pythonw.exe"
+        }
+
+        It "stops (exit 1) with nothing switched when current.json stops being valid JSON once the run holds its lock" {
+            Invoke-TestInstall (New-TestZip "1.0.0") @{ BlockRuntimeNetwork = $true }
+            Invoke-TestInstall (New-TestZip "1.1.0") @{ BlockRuntimeNetwork = $false }
+            $script:RecordFile = Join-Path $script:Root "current.json"
+            # Only an administrator, or a fault, can do this; the run must still not
+            # take the record for a missing one.
+            Mock Get-Process { [IO.File]::WriteAllText($script:RecordFile, '{ "version": "1.1.0", ') }
+            { Invoke-TestInstall (New-TestZip "1.2.0") @{ BlockRuntimeNetwork = $false } } | Should -Throw "STOP 1"
+            $script:Stops[0] | Should -BeLike "1 The install record (current.json) is there but does not hold a JSON object*"
+            Get-Current | Should -BeExactly "1.1.0"
+            [IO.File]::ReadAllText($script:RecordFile) | Should -BeExactly '{ "version": "1.1.0", '
+            Get-Kept | Should -BeExactly "1.0.0,1.1.0"
+            Get-RuleList | Should -BeExactly "1.0.0 python.exe,1.0.0 pythonw.exe,1.1.0 python.exe,1.1.0 pythonw.exe"
+        }
+
+        It "stops with exit 1, not as someone else's folder (exit 2), when current.json <Label> before the run starts" -TestCases @(
+            @{ Label = "is held open with no sharing"; Kind = "held"; Says = "is there but could not be read" }
+            @{ Label = "is not valid JSON"; Kind = "invalid"; Says = "is there but does not hold a JSON object" }
+            @{ Label = "holds JSON that is not an object"; Kind = "list"; Says = "is there but does not hold a JSON object" }
+            @{ Label = "is empty"; Kind = "empty"; Says = "is there but does not hold a JSON object" }
+        ) {
+            param($Label, $Kind, $Says)
+            $null = $Label
+            Invoke-TestInstall (New-TestZip "1.0.0")
+            $file = Join-Path $script:Root "current.json"
+            switch ($Kind) {
+                "held" { Open-Held $file }
+                "invalid" { [IO.File]::WriteAllText($file, "not json") }
+                "list" { [IO.File]::WriteAllText($file, '[{"version": "1.0.0"}]') }
+                "empty" { [IO.File]::WriteAllText($file, "") }
+            }
+            foreach ($with in @{ Package = (New-TestZip "1.1.0") }, @{ Package = ""; Rollback = $true },
+                              @{ Package = ""; Rollback = $false; RemoveSlot = "0.9.0" }) {
+                $script:Stops = @()
+                { Invoke-TestInstall $with.Package $with } | Should -Throw "STOP 1"
+                $script:Stops[0] | Should -BeLike "1 The install record (current.json) $Says*"
+            }
+            Close-Held
+            Get-Current | Should -BeExactly "1.0.0"
+            Get-Kept | Should -BeExactly "1.0.0"
+        }
+
+        It "still takes a current.json that is someone else's JSON object for someone else's file (exit 2)" {
+            Invoke-TestInstall (New-TestZip "1.0.0")
+            [IO.File]::WriteAllText((Join-Path $script:Root "current.json"), '{"name": "another program"}')
+            { Invoke-TestInstall (New-TestZip "1.1.0") } | Should -Throw "STOP 2"
+            Get-Current | Should -BeExactly "1.0.0"
+        }
+
+        It "stops (exit 1) before the switch when the new version's version.json is held open with no sharing, so no version becomes current without its rules" {
+            Invoke-TestInstall (New-TestZip "1.0.0") @{ BlockRuntimeNetwork = $true }
+            Invoke-TestInstall (New-TestZip "1.1.0") @{ BlockRuntimeNetwork = $false }
+            $before = [IO.File]::ReadAllText((Join-Path $script:Root "current.json"))
+            $script:NewRecord = Join-Path $script:Root "versions\1.2.0\version.json"
+            # Held from the moment the new version's folder is in place (the last step
+            # of Install-Version), before its rules are added and before the switch.
+            Mock Set-InheritedOnly {
+                Set-InheritedOnlyAsWritten $Path
+                if ([IO.File]::Exists($script:NewRecord)) { Open-Held $script:NewRecord }
+            }
+            try { { Invoke-TestInstall (New-TestZip "1.2.0") @{ BlockRuntimeNetwork = $false } } | Should -Throw "STOP 1" }
+            finally { Close-Held }
+            $script:Stops[0] | Should -BeLike "1 The version.json of version 1.2.0 is there but could not be read*"
+            Get-Current | Should -BeExactly "1.1.0"
+            [IO.File]::ReadAllText((Join-Path $script:Root "current.json")) | Should -BeExactly $before
+            (Get-ItemProperty -LiteralPath $script:RegPath).DisplayVersion | Should -BeExactly "1.1.0"
+            Get-RuleList | Should -BeExactly "1.0.0 python.exe,1.0.0 pythonw.exe,1.1.0 python.exe,1.1.0 pythonw.exe"
+            # The next run, with the file free: the copy already there is this package,
+            # so nothing is copied; its rules come before it becomes current.
+            Mock Set-InheritedOnly { Set-InheritedOnlyAsWritten $Path }
+            Mock New-MachineStagedCopy { throw "copied" }
+            Invoke-TestInstall (New-TestZip "1.2.0") @{ BlockRuntimeNetwork = $false }
+            Get-Current | Should -BeExactly "1.2.0"
+            @($script:AddedAt | Where-Object { $_ -like "*1.2.0 *" }) | Should -Be @(
+                "$FirewallGroup 1.2.0 python.exe@1.1.0", "$FirewallGroup 1.2.0 pythonw.exe@1.1.0")
+            (Get-Record).slots."1.2.0".schema | Should -Be 2
+        }
+
+        It "stops (exit 1) when a kept version's version.json <Label>, and keeps that version, its rules and the record" -TestCases @(
+            @{ Label = "is held open with no sharing"; Kind = "held"; Says = "is there but could not be read" }
+            @{ Label = "is not valid JSON"; Kind = "invalid"; Says = "is there but does not hold a JSON object" }
+        ) {
+            param($Label, $Kind, $Says)
+            $null = $Label
+            Invoke-TestInstall (New-TestZip "1.0.0") @{ BlockRuntimeNetwork = $true }
+            Invoke-TestInstall (New-TestZip "1.1.0") @{ BlockRuntimeNetwork = $false }
+            $before = [IO.File]::ReadAllText((Join-Path $script:Root "current.json"))
+            $script:OldRecord = Join-Path $script:Root "versions\1.0.0\version.json"
+            if ($Kind -eq "held") {
+                # Once the run holds its lock, as above.
+                Mock Get-Process { Open-Held $script:OldRecord }
+            } else {
+                [IO.File]::WriteAllText($script:OldRecord, '{ "version": ')
+            }
+            foreach ($with in @{ Package = (New-TestZip "1.2.0") }, @{ Package = ""; Rollback = $true }) {
+                $script:Stops = @()
+                try { { Invoke-TestInstall $with.Package $with } | Should -Throw "STOP 1" }
+                finally { Close-Held }
+                $script:Stops[0] | Should -BeLike "1 The version.json of version 1.0.0 $Says*"
+                Get-Current | Should -BeExactly "1.1.0"
+                [IO.File]::ReadAllText((Join-Path $script:Root "current.json")) | Should -BeExactly $before
+                Get-RuleList | Should -BeExactly "1.0.0 python.exe,1.0.0 pythonw.exe,1.1.0 python.exe,1.1.0 pythonw.exe"
+                [IO.Directory]::Exists((Join-Path $script:Root "versions\1.0.0")) | Should -BeTrue
+            }
+        }
+
+        It "reads each record once under the lock, so one that cannot be read later cannot stop the run after the switch" {
+            Invoke-TestInstall (New-TestZip "1.0.0") @{ BlockRuntimeNetwork = $true }
+            Invoke-TestInstall (New-TestZip "1.1.0") @{ BlockRuntimeNetwork = $false }
+            $script:OldRecord = Join-Path $script:Root "versions\1.1.0\version.json"
+            # Held only once the new version's rules are being added: every record was
+            # read before that, so the run finishes with what it read.
+            Mock Add-RuntimeRule {
+                $script:Rules[$Name] = $Program
+                Open-Held $script:OldRecord
+            }
+            try { Invoke-TestInstall (New-TestZip "1.2.0") @{ BlockRuntimeNetwork = $false } }
+            finally { Close-Held }
+            Get-Current | Should -BeExactly "1.2.0"
+            (Get-Record).previous | Should -BeExactly "1.1.0"
+            (Get-Record).block_runtime_network | Should -BeTrue
+            ((@((Get-Record).slots.PSObject.Properties.Name) | Sort-Object) -join ",") | Should -BeExactly "1.1.0,1.2.0"
+            Get-RuleList | Should -BeExactly "1.1.0 python.exe,1.1.0 pythonw.exe,1.2.0 python.exe,1.2.0 pythonw.exe"
+        }
+
+        It "waits a moment for a record in use, and reads it once it is free" {
+            Invoke-TestInstall (New-TestZip "1.0.0")
+            $file = Join-Path $script:Root "current.json"
+            Set-Variable -Name RecordReadSeconds -Value 30
+            Open-Held $file
+            Mock Start-Sleep { Close-Held }
+            $read = Read-RecordFile $file
+            $read.State | Should -BeExactly "ok"
+            $read.Value.version | Should -BeExactly "1.0.0"
+            Should -Invoke Start-Sleep -Times 1 -Exactly
+            (Read-RecordFile (Join-Path $script:Root "none.json")).State | Should -BeExactly "missing"
+            (Read-RecordFile (Join-Path $script:Root "none\version.json")).State | Should -BeExactly "missing"
         }
     }
 
@@ -1173,6 +1480,62 @@ Describe "uninstall.ps1 -Machine" {
         $root = New-TestMachineInstall @{ "2.0.0" = 2; "2.1.0" = 2 } "2.1.0"
         Invoke-TestUninstall
         [IO.Directory]::Exists($root) | Should -BeFalse
+    }
+
+    # Audit of 312d9a73, M5: a record that is there but cannot be read is not taken
+    # for "no version kept". The uninstall then cannot tell whether a version is kept
+    # for an earlier storage format, so it removes nothing (exit 1) unless
+    # -IncludeKeptSlots says to remove every version. Before the fix it went on.
+    It "removes nothing (exit 1) when <Label>, unless -IncludeKeptSlots" -TestCases @(
+        @{ Label = "current.json is held open with no sharing"; File = "current.json"; Kind = "held" }
+        @{ Label = "current.json is not valid JSON"; File = "current.json"; Kind = "invalid" }
+        @{ Label = "the kept version's version.json is held open with no sharing"; File = "versions\1.0.0\version.json"; Kind = "held" }
+        @{ Label = "the kept version's version.json is not valid JSON"; File = "versions\1.0.0\version.json"; Kind = "invalid" }
+    ) {
+        param($Label, $File, $Kind)
+        $null = $Label
+        $script:Stops = @()
+        Mock Stop-Uninstall { $script:Stops += "$Code $Message"; throw "STOP $Code" }
+        $root = New-TestMachineInstall @{ "1.0.0" = 1; "2.0.0" = 2 } "2.0.0"
+        $path = Join-Path $root $File
+        Set-Variable -Name RecordReadSeconds -Value 1    # this test's waits, read by Read-RecordFile
+        Set-Variable -Name LockRetrySeconds -Value 1     # and by Invoke-LockRetry
+        if ($Kind -eq "invalid") { [IO.File]::WriteAllText($path, "{ not json") }
+        $before = Get-Snapshot $root
+        $held = $null
+        if ($Kind -eq "held") {
+            $held = [IO.FileStream]::new($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        }
+        try { { Invoke-TestUninstall } | Should -Throw "STOP 1" } finally { if ($held) { $held.Dispose() } }
+        @($script:Stops).Count | Should -Be 1
+        $script:Stops[0] | Should -BeLike "1 *so nothing was removed*-IncludeKeptSlots*"
+        Get-Snapshot $root | Should -BeExactly $before
+        Test-Path -LiteralPath $script:RegPath | Should -BeTrue
+        Test-Path -LiteralPath $script:EventPath | Should -BeTrue
+        Exit-InstallLock
+        Invoke-TestUninstall @{ IncludeKeptSlots = $true }
+        [IO.Directory]::Exists($root) | Should -BeFalse
+        Test-Path -LiteralPath $script:RegPath | Should -BeFalse
+    }
+
+    It "still stops for a kept version (exit 5), not for the record, when every record can be read" {
+        $root = New-TestMachineInstall @{ "1.0.0" = 1; "2.0.0" = 2 } "2.0.0"
+        # A version folder the record does not list, with a version.json that is not
+        # valid JSON, is not one the uninstall depends on.
+        [void][IO.Directory]::CreateDirectory((Join-Path $root "versions\0.5.0"))
+        [IO.File]::WriteAllText((Join-Path $root "versions\0.5.0\version.json"), "{ not json")
+        { Invoke-TestUninstall } | Should -Throw "STOP 5"
+    }
+
+    It "warns about the firewall it cannot read when the record cannot say whether the choice was made (M5)" {
+        $script:Warnings = @()
+        Mock Get-RuntimeRule { throw "the service is stopped" }
+        Mock Write-Warn { $script:Warnings += $Message }
+        $root = New-TestMachineInstall @{ "1.0.0" = 2 } "1.0.0"
+        [IO.File]::WriteAllText((Join-Path $root "current.json"), "{ not json")
+        Invoke-TestUninstall @{ IncludeKeptSlots = $true }
+        [IO.Directory]::Exists($root) | Should -BeFalse
+        @($script:Warnings) | Should -Be @("The runtime firewall rules could not be removed; remove the rules in their group by hand.")
     }
 
     It "removes nothing when <Label> (exit <Code>)" -TestCases @(
