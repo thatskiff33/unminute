@@ -4683,6 +4683,24 @@ class InstallerIsolationTests(unittest.TestCase):
         self.assertEqual(installer_starts(ast.parse(textwrap.dedent(other))), [])
 
 
+def hold_open(path):
+    """Opens path for reading with no sharing, as any account that can read the file
+    may, so nobody else can open it; returns a function that lets it go."""
+    import ctypes
+    from ctypes import wintypes
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD,
+                                     wintypes.HANDLE)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    # GENERIC_READ, no sharing, OPEN_EXISTING.
+    handle = kernel32.CreateFileW(str(path), 0x80000000, 0, None, 3, 0, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return lambda: kernel32.CloseHandle(handle)
+
+
 def delete_test_key(subkey):
     """Removes a throwaway HKCU key these tests made, with everything under it."""
     import winreg
@@ -4864,6 +4882,87 @@ class MachineModeScriptTests(unittest.TestCase):
         self.assertIn("result=stopped code=4",
                       (root / "logs" / "install.log").read_text(encoding="utf-8"))
 
+    def test_a_machine_run_stops_at_a_record_that_is_there_but_cannot_be_read(self):
+        # Audit of 312d9a73, M5: a standard user can read the install folder, so can
+        # hold current.json, or a version's version.json, open with no sharing. The run
+        # must not take such a record, or one that is not valid JSON, for a missing
+        # one: it stops with exit 1 (failed) and says which record, before anything is
+        # written. Before the fix a held or damaged current.json read as someone
+        # else's file (exit 2), and a held version.json as a folder that is not a
+        # version, and the run went on. The real script, in run_installer's minimal
+        # environment, with elevation and the folder's permissions as read stood in
+        # (as above) and a 1 second wait for a file in use; the whole flow, with the
+        # hold timed against the run, is in tests/powershell/Machine.Tests.ps1.
+        zpath = self.root / "Unminute-1.1.0.zip"
+        zpath.write_bytes(b"not read")
+        self.addCleanup(delete_test_key, TEST_KEY + "-machine")
+        copy = self.machine_copy("install-record.ps1", "\n".join((
+            "function Test-Elevated { $true }",
+            "function Get-FolderSecurity([string]$Path) { Get-MachineRootSecurity }",
+            "$RecordReadSeconds = 1")))
+        root = self.root / "Program Files" / "Unminute"
+        slot = root / "versions" / "1.0.0"
+        record = root / "current.json"
+        info = slot / "version.json"
+        good = json.dumps({"format": 2, "version": "1.0.0", "mode": "machine", "managed": True,
+                           "previous": None, "block_runtime_network": True,
+                           "slots": {"1.0.0": {"schema": 2, "seq": 1}}})
+        env = {"LOCALAPPDATA": str(self.local), "APPDATA": str(self.appdata)}
+        cannot_read = "is there but could not be read"
+        no_object = "is there but does not hold a JSON object"
+        the_record = "The install record (current.json) "
+        the_version = "The version.json of version 1.0.0 "
+        cases = (("current.json held", record, None, the_record + cannot_read),
+                 ("current.json not JSON", record, "{ not json", the_record + no_object),
+                 ("version.json held", info, None, the_version + cannot_read),
+                 ("version.json not JSON", info, "{ not json", the_version + no_object))
+        for label, target, text, says in cases:
+            with self.subTest(label):
+                shutil.rmtree(root, ignore_errors=True)
+                slot.mkdir(parents=True)
+                info.write_text(json.dumps({"name": "Unminute", "version": "1.0.0", "schema": 2}))
+                record.write_text(good)
+                if text is not None:
+                    target.write_text(text)
+                before = snapshot(root)
+                release = hold_open(target) if text is None else (lambda: None)
+                try:
+                    r = run_installer(copy, None, self.root, f"-Package '{zpath}'", env=env,
+                                      cwd=self.root, machine=True)
+                finally:
+                    release()
+                out = r.stdout + r.stderr
+                self.assertEqual(r.returncode, 1, out)
+                self.assertIn(says, r.stderr)
+                self.assertIn("so the current version was not changed", r.stderr)
+                self.assertNotIn("did not put there", out)
+                # Nothing was written: no lock, log or unpacked package.
+                self.assertEqual(snapshot(root), before)
+
+    def test_windows_powershell_is_named_by_its_full_path(self):
+        # Audit of 312d9a73, L19: the uninstall command in the registry, and
+        # install.cmd, named powershell.exe with no path, which Windows then looks up
+        # (for a .cmd, in the current folder first, then PATH). Each now names Windows
+        # PowerShell under the system folder: the installer from Windows' own system
+        # directory, never PATH or an environment variable; install.cmd, which has no
+        # such call, through %SystemRoot%. No script names a bare powershell.exe.
+        for name in ("install.ps1", "uninstall.ps1", "install.cmd"):
+            text = (ROOT / "packaging" / name).read_text(encoding="utf-8")
+            self.assertEqual(re.findall(r"(?i)(?<![\\\w])powershell\.exe", text), [], name)
+        cmd = (ROOT / "packaging" / "install.cmd").read_text(encoding="utf-8")
+        self.assertIn('\n"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" '
+                      '-NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*\n',
+                      cmd.replace("\r\n", "\n"))
+        self.assertNotRegex(cmd, r"(?im)^\s*powershell\b")
+        install = (ROOT / "packaging" / "install.ps1").read_text(encoding="utf-8")
+        self.assertIn('[IO.Path]::Combine([Environment]::SystemDirectory, '
+                      '"WindowsPowerShell\\v1.0\\powershell.exe")', install)
+        entry = install[install.index("function Register-Uninstall"):
+                        install.index("# -- machine mode, shared (#111 B6b) --")]
+        self.assertIn('"`"$(Get-WindowsPowerShell)`" -NoProfile -ExecutionPolicy Bypass -File ',
+                      entry)
+        self.assertNotIn("$env:", entry)
+
     def test_both_scripts_have_the_same_machine_section(self):
         def section(name):
             text = (ROOT / "packaging" / name).read_text(encoding="utf-8")
@@ -4884,6 +4983,9 @@ class MachineModeScriptTests(unittest.TestCase):
         # own section (tests/powershell/Isolation.ps1 checks where each command is).
         for function in ("Get-RuntimeRule", "Remove-RuntimeRule"):
             self.assertIn(f"function {function}", shared)
+        # Audit of 312d9a73, M5: both scripts read the install's records the same way,
+        # telling one that is missing from one that cannot be read.
+        self.assertIn("function Read-RecordFile", shared)
         # Junctions are removed as links only, never with Remove-Item -Recurse.
         self.assertIn("[IO.Directory]::Delete($Path, $false)", shared)
         for name in ("install.ps1", "uninstall.ps1"):

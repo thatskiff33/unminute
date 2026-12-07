@@ -471,6 +471,7 @@
   ],
   "test_hardening": [
    ".claude/settings.json",
+   "packaging/install.cmd",
    "packaging/install.ps1",
    "packaging/uninstall.ps1",
    "tools/build_package.py",

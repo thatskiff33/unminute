@@ -58,14 +58,18 @@
   IT's model package installed (#111 B7a) and this script), the Start menu entry for
   all users, the runtime firewall rules (#111 B7b: every rule in their group; a failure
   only warns, and a firewall it cannot read warns only where current.json recorded the
-  choice), the Event Log source and, last, the machine-wide uninstall entry. While a version kept for people whose workspace has
+  choice or cannot be read itself), the Event Log source and, last, the machine-wide uninstall entry. While a version kept for people whose workspace has
   not moved to the current storage format is installed, it removes nothing
   unless -IncludeKeptSlots is given (exit 5), so a misconfigured "uninstall
-  previous version" in Intune fails safe (#111 B6-11). It never reads or writes
+  previous version" in Intune fails safe (#111 B6-11). When current.json, or a
+  kept version's version.json, is there but cannot be read or does not hold a
+  JSON object, it cannot tell whether such a version is kept, so it also
+  removes nothing unless -IncludeKeptSlots is given (exit 1). It never reads or writes
   a user's profile: workspaces, models, tokens and the lid setting are left as
   they are (#111 B6-9), so -Offboard, which is each person's own, is refused.
   Machine exit codes: 0 removed, 1 failed (including anything in the folder that
-  the installer did not put there), 2 not allowed (a 32-bit or non-elevated run,
+  the installer did not put there, or an install record that is there but
+  cannot be read), 2 not allowed (a 32-bit or non-elevated run,
   or -InstallDir or -Offboard with -Machine), 3 the app, or an install or update,
   is running, 4 the install folder's permissions have changed, 5 a version kept
   for an earlier storage format is still installed.
@@ -1035,20 +1039,90 @@ function Remove-RuntimeRule([string]$Name) {
     Remove-NetFirewallRule -Name $Name -PolicyStore $FirewallStore -ErrorAction Stop
 }
 
+# The install's records: current.json and each version's version.json (audit of
+# 312d9a73, M5). Everyone may read the install folder, so any account can hold one of
+# them open with no sharing while IT's run reads it. That, or a record whose text is
+# not a JSON object, must never pass for a record that is not there, so Read-RecordFile
+# says which it is, in State:
+#   missing     no such file;
+#   ok          a JSON object, in Value;
+#   unreadable  there, but Windows refused the read (a file in use is tried again for
+#               up to $RecordReadSeconds first);
+#   invalid     there, but not a JSON object.
+# What follows is each script's: install.ps1 stops before anything is switched, and
+# uninstall.ps1 removes nothing where the record decides (exit 1 for both).
+$RecordReadSeconds = 5
+
+function Read-RecordFile([string]$Path) {
+    $clock = $null
+    $pause = 100
+    while ($true) {
+        try {
+            # Sharing everything, so this read gets in nobody's way.
+            $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+                [IO.FileShare]"ReadWrite, Delete")
+            try {
+                # As Get-Content reads it: by its byte-order mark, or in the system's code page.
+                $text = [IO.StreamReader]::new($stream, [Text.Encoding]::Default, $true).ReadToEnd()
+            } finally { $stream.Dispose() }
+            break
+        } catch {
+            $gone = $false
+            $inUse = $false
+            for ($e = $_.Exception; $e; $e = $e.InnerException) {
+                if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException]) { $gone = $true }
+                # In use: a sharing violation (0x80070020) or a lock violation (0x80070021).
+                if ($e -is [IO.IOException] -and @(0x80070020, 0x80070021) -contains $e.HResult) { $inUse = $true }
+            }
+            if ($gone) { return [pscustomobject]@{ State = "missing"; Value = $null } }
+            if ($null -eq $clock) { $clock = [Diagnostics.Stopwatch]::StartNew() }
+            $left = $RecordReadSeconds * 1000 - $clock.ElapsedMilliseconds
+            if (-not $inUse -or $left -le 0) { return [pscustomobject]@{ State = "unreadable"; Value = $null } }
+            Start-Sleep -Milliseconds ([Math]::Min($pause, $left))
+            $pause = [Math]::Min($pause * 2, 1000)
+        }
+    }
+    # An object's text starts with {, since PowerShell 7's ConvertFrom-Json reads a
+    # one-item list as its item.
+    $value = $null
+    if ($text -match '\A[ \t\r\n]*\{') {
+        try { $value = ConvertFrom-Json -InputObject $text } catch { $value = $null }
+    }
+    if ($value -isnot [Management.Automation.PSCustomObject]) { return [pscustomobject]@{ State = "invalid"; Value = $null } }
+    return [pscustomobject]@{ State = "ok"; Value = $value }
+}
+
 # -- end of the shared machine section ----------------------------------------------------
 
 # -- machine mode: the uninstall (#111 B6b) ---------------------------------------------
+
+# One of the records that say whether a version is kept for an earlier storage format
+# (current.json, or a version's version.json), as an object; $null when there is none.
+# One that is there but cannot be read (any account can hold it open), or does not
+# hold a JSON object, cannot say, so it is not taken for "none kept": the uninstall
+# removes nothing (exit 1) unless -IncludeKeptSlots says to remove every version
+# whatever is kept (audit of 312d9a73, M5).
+function Read-KeptRecord([string]$Path, [string]$What) {
+    $read = Read-RecordFile $Path
+    if ($read.State -eq "ok") { return $read.Value }
+    if ($read.State -eq "missing") { return $null }
+    $why = "does not hold a JSON object"
+    if ($read.State -eq "unreadable") { $why = "could not be read (another program may have it open)" }
+    Stop-Uninstall 1 ("$What is there but $why, so nothing was removed: it says whether a version is still " +
+        "kept for people whose workspace has not moved to the current storage format. Run this again, or " +
+        "with -IncludeKeptSlots to remove every version whatever is kept.")
+}
 
 # How many versions current.json keeps beside the current one with an earlier
 # storage format: the version kept for people whose workspace has not moved to the
 # current format yet. Only versions the record keeps (its slots and previous) count,
 # so a version an earlier install could not remove does not (review of 4c0daf2).
 # Each format is read from the version's own version.json; none when the current
-# version or its format cannot be told.
+# version or its format cannot be told. Asked only without -IncludeKeptSlots, and it
+# reads the records through Read-KeptRecord.
 function Get-KeptOlderSlotCount([string]$Root) {
-    $currentFile = [IO.Path]::Combine($Root, "current.json")
-    if (-not [IO.File]::Exists($currentFile)) { return 0 }
-    try { $record = Get-Content -LiteralPath $currentFile -Raw | ConvertFrom-Json } catch { return 0 }
+    $record = Read-KeptRecord ([IO.Path]::Combine($Root, "current.json")) "The install record (current.json)"
+    if (-not $record) { return 0 }
     $current = [string]$record.version
     $listed = @([string]$record.previous)
     if ($record.slots -is [Management.Automation.PSCustomObject]) { $listed += @($record.slots.PSObject.Properties.Name) }
@@ -1059,8 +1133,8 @@ function Get-KeptOlderSlotCount([string]$Root) {
         if ((Test-Link $dir) -or -not ($dir.Name -cmatch '^[0-9A-Za-z][0-9A-Za-z.+_-]{0,63}\z') -or
             $dir.Name.EndsWith(".") -or $dir.Name -match '\.(partial|old|retired)\z') { continue }
         if ($dir.Name -cne $current -and $listed -cnotcontains $dir.Name) { continue }
-        try { $info = Get-Content -LiteralPath ([IO.Path]::Combine($dir.FullName, "version.json")) -Raw | ConvertFrom-Json }
-        catch { continue }
+        $info = Read-KeptRecord ([IO.Path]::Combine($dir.FullName, "version.json")) "The version.json of version $($dir.Name)"
+        if (-not $info) { continue }
         $schema = $info.schema
         if (([string]$info.version) -ceq $dir.Name -and ($schema -is [int] -or $schema -is [long]) -and $schema -gt 0) {
             $schemas[$dir.Name] = [long]$schema
@@ -1081,18 +1155,22 @@ function Unregister-EventSource {
 
 # Whether current.json records the runtime firewall choice (#111 B7b): the
 # "block_runtime_network": true install.ps1 -Machine -BlockRuntimeNetwork writes.
+# A record that is there but cannot be read, or holds no JSON object, cannot say, so
+# it counts as recorded: the uninstall then warns if it cannot read the firewall
+# (audit of 312d9a73, M5).
 function Test-RuntimeBlockRecorded([string]$Root) {
-    $currentFile = [IO.Path]::Combine($Root, "current.json")
-    if (-not [IO.File]::Exists($currentFile)) { return $false }
-    try { $record = Get-Content -LiteralPath $currentFile -Raw | ConvertFrom-Json } catch { return $false }
-    return [bool]($record -and $record.block_runtime_network -is [bool] -and $record.block_runtime_network)
+    $read = Read-RecordFile ([IO.Path]::Combine($Root, "current.json"))
+    if ($read.State -eq "missing") { return $false }
+    if ($read.State -ne "ok") { return $true }
+    $record = $read.Value
+    return [bool]($record.block_runtime_network -is [bool] -and $record.block_runtime_network)
 }
 
 # Removes every rule in the runtime firewall group (#111 B7b), whether or not
 # current.json still records the choice, once the versions they name are gone. A
 # failure only warns: a block rule for a program that no longer exists does nothing.
 # When the group cannot be read (the firewall service stopped, for example), it
-# warns only if current.json recorded the choice ($Recorded, #455); a rule found
+# warns only if current.json recorded the choice or could not say ($Recorded, #455); a rule found
 # that cannot be removed always warns.
 function Remove-RuntimeBlock([bool]$Recorded) {
     $message = "The runtime firewall rules could not be removed; remove the rules in their group by hand."

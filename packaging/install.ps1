@@ -85,7 +85,9 @@
   its runtime\python.exe and one for runtime\pythonw.exe, by their real paths,
   in a group of their own ($FirewallGroup). The choice is kept in current.json
   ("block_runtime_network": true), so later installs, rollbacks and removals
-  keep the rules in step with the installed versions without the switch; the
+  keep the rules in step with the installed versions without the switch; rules
+  already in the group count as the choice too, so a record that has lost it
+  cannot leave a new version unblocked. The
   machine uninstall removes the group. The download process is the same
   program, so the rules also stop model downloads: they are for computers where
   IT stages the models and sets AllowModelDownloads to 0, or AllowUserModels
@@ -96,7 +98,16 @@
   switch turns it on for the version already installed (nothing is copied).
   There is no switch to turn the choice off: the machine uninstall removes it
   with the rules.
-  Machine exit codes: 0 installed, 1 failed, 2 not allowed (a 32-bit or
+  The install's records (current.json and each installed version's
+  version.json) decide which version is previous, which are kept and whether
+  the rules are kept. One that is there but cannot be read (any account can
+  hold it open), or does not hold a JSON object, is never taken for a missing
+  one: the run stops (exit 1) before anything is switched.
+  The same version again is kept as installed only when it matches its
+  manifest and that manifest is the package's, byte for byte; otherwise it is
+  replaced through a verified copy.
+  Machine exit codes: 0 installed, 1 failed (including an install record that
+  is there but cannot be read), 2 not allowed (a 32-bit or
   non-elevated run, a refused switch, a package that states no storage format,
   prerequisites missing, or an install folder holding entries or a link the
   installer did not put there), 3 the app is running, 4 the package failed
@@ -135,6 +146,7 @@ $script:StagedCopy = $null           # versions\<version>.partial while this run
 $script:InstallLock = $null
 $script:MachineTemp = $null          # machine mode's temporary folder, and TMP and TEMP before it
 $script:RuntimeBlock = $false        # this run keeps the runtime firewall rules (#111 B7b)
+$script:RecordCache = @{}            # machine mode: the install's records as this run read them, by path
 $RegKey = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Unminute"
 # Managed policy, read (never written) by a machine install that blocks the runtime's
 # network (#111 B7b), to warn while downloads are still allowed. Set once, here, so the
@@ -447,6 +459,18 @@ function Get-PackageProblem([string]$Root) {
     return $null
 }
 
+# Whether two copies of a package hold the same package-manifest.json, byte for byte
+# (by SHA-256). One that is missing or cannot be read is never the same. A machine
+# install keeps the version already installed only when its manifest is the verified
+# package's (audit of 312d9a73, L17): matching its own manifest is not enough.
+function Test-SameManifest([string]$Installed, [string]$Package) {
+    try {
+        $one = Get-FileSha256 ([IO.Path]::Combine($Installed, "package-manifest.json"))
+        $other = Get-FileSha256 ([IO.Path]::Combine($Package, "package-manifest.json"))
+        return [bool]($one -and $one -ceq $other)
+    } catch { return $false }
+}
+
 function Test-AppRunning {
     $running = Get-Process -ErrorAction SilentlyContinue | Where-Object {
         try { $_.Path -and $_.Path.StartsWith($Options.InstallDir.TrimEnd("\") + "\", [StringComparison]::OrdinalIgnoreCase) } catch { $false }
@@ -513,12 +537,17 @@ function Remove-FolderTree([IO.DirectoryInfo]$Dir) {
 }
 
 # A version the installer made: a plain name, not a link, holding a version.json
-# (not a link) whose version is that name, exactly.
+# (not a link) whose version is that name, exactly. Machine mode reads that file
+# through Read-VersionRecord: one that is there but cannot be read stops the run
+# rather than passing for a folder that is not a version (audit of 312d9a73, M5).
 function Test-OwnVersion([IO.DirectoryInfo]$Dir) {
     if (-not (Test-VersionName $Dir.Name) -or (Test-Link $Dir)) { return $false }
     $file = [IO.FileInfo]::new([IO.Path]::Combine($Dir.FullName, "version.json"))
     if (-not $file.Exists -or (Test-Link $file)) { return $false }
-    try { $info = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json } catch { return $false }
+    if ($Options.Machine) { $info = Read-VersionRecord $Dir }
+    else {
+        try { $info = Get-Content -LiteralPath $file.FullName -Raw | ConvertFrom-Json } catch { return $false }
+    }
     return ([string]$info.version) -ceq $Dir.Name
 }
 
@@ -587,6 +616,9 @@ function Assert-InstallFolder([string]$Dir) {
         elseif (Test-Link $item) { $links++ }
         elseif ($isDir -ne (@("versions", "logs") -contains $item.Name)) { $foreign++ }
         elseif ($item.Name -eq "current.json") {
+            # Machine mode: a record that is there but cannot be read, or holds no JSON
+            # object, stops the run here (exit 1); it is not someone else's file.
+            if ($Options.Machine) { [void](Read-InstallRecord $item.FullName) }
             if (Test-InstallRecord $item) { $install = $true } else { $foreign++ }
         }
         elseif ($item.Name -eq "uninstall.ps1") { $uninstaller = $true }
@@ -783,6 +815,7 @@ function Install-Version([string]$Staging, [string]$Version) {
     if (Test-Path -LiteralPath $target) { Invoke-LockRetry { Rename-Item -LiteralPath $target -NewName (Split-Path $old -Leaf) } $target }
     Invoke-LockRetry { Rename-Item -LiteralPath $staging -NewName (Split-Path $target -Leaf) } $staging
     $script:StagedCopy = $null
+    $script:RecordCache.Remove([IO.Path]::Combine($target, "version.json"))     # a new folder: read again
     try { Remove-OwnFolder $old } catch { }        # if it fails, the next install of this version removes it
     Copy-Item -LiteralPath (Join-Path $target "uninstall.ps1") -Destination (Join-Path $Options.InstallDir "uninstall.ps1") -Force
     if ($Options.Machine) { Set-InheritedOnly (Join-Path $Options.InstallDir "uninstall.ps1") }
@@ -803,8 +836,12 @@ function Install-Version([string]$Staging, [string]$Version) {
 # (read_slots) reads it.
 
 # The storage format a version's version.json states, or $null when it states none.
+# For a version a machine run has already read (Test-OwnVersion), from that reading.
 function Get-VersionSchema([string]$Folder) {
-    try { $info = Get-Content -LiteralPath (Join-Path $Folder "version.json") -Raw | ConvertFrom-Json } catch { return $null }
+    try {
+        $info = $script:RecordCache[[IO.Path]::Combine($Folder, "version.json")]
+        if (-not $info) { $info = Get-Content -LiteralPath (Join-Path $Folder "version.json") -Raw | ConvertFrom-Json }
+    } catch { return $null }
     $schema = $info.schema
     if (($schema -is [int] -or $schema -is [long]) -and $schema -gt 0) { return [long]$schema }
     return $null
@@ -881,6 +918,7 @@ function Save-RecordFile([string]$File, [string]$Text) {
         $stream.Flush($true)
     } finally { $stream.Dispose() }
     Move-RecordFile $temp $File
+    $script:RecordCache.Remove($File)             # what a machine run read is no longer what is there
 }
 
 function Move-RecordFile([string]$Temp, [string]$File) {
@@ -1028,7 +1066,8 @@ namespace ShellLnk {
 # recreates the shortcut and entry that version's own uninstaller expects.
 function Get-VersionAppName([string]$Target) {
     try {
-        $info = Get-Content -LiteralPath (Join-Path $Target "version.json") -Raw | ConvertFrom-Json
+        $info = $script:RecordCache[[IO.Path]::Combine($Target, "version.json")]     # a machine run's own reading
+        if (-not $info) { $info = Get-Content -LiteralPath (Join-Path $Target "version.json") -Raw | ConvertFrom-Json }
         if ($info.name) { return [string]$info.name }
     } catch { }
     return $AppName
@@ -1094,13 +1133,21 @@ function Update-PinnedShortcut([string]$Target, [string[]]$Folders = @()) {
     }
 }
 
+# Windows PowerShell by its full path, for the uninstall command: under the system
+# folder as Windows itself gives it, never a bare name (found by a search when the
+# command runs, in places that include the current folder and PATH) and never from an
+# environment variable (audit of 312d9a73, L19).
+function Get-WindowsPowerShell {
+    return [IO.Path]::Combine([Environment]::SystemDirectory, "WindowsPowerShell\v1.0\powershell.exe")
+}
+
 # The uninstall entry (Intune's detection reads DisplayVersion). Machine mode
 # (#111 B6b): the HKLM entry in the 64-bit view (the run is 64-bit, Assert-MachineContext),
 # an uninstall command with -Machine, and the icon through the current junction,
 # which never moves.
 function Register-Uninstall([string]$Target, [string]$Version) {
     $sizeKb = [int]((Get-ChildItem -LiteralPath $Target -Recurse -File | Measure-Object Length -Sum).Sum / 1KB)
-    $script = "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Options.InstallDir 'uninstall.ps1')`""
+    $script = "`"$(Get-WindowsPowerShell)`" -NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $Options.InstallDir 'uninstall.ps1')`""
     if ($Options.Machine) {
         $key = Get-MachineRegKey
         $uninstall = "$script -Machine"
@@ -1326,6 +1373,59 @@ function Remove-RuntimeRule([string]$Name) {
     Remove-NetFirewallRule -Name $Name -PolicyStore $FirewallStore -ErrorAction Stop
 }
 
+# The install's records: current.json and each version's version.json (audit of
+# 312d9a73, M5). Everyone may read the install folder, so any account can hold one of
+# them open with no sharing while IT's run reads it. That, or a record whose text is
+# not a JSON object, must never pass for a record that is not there, so Read-RecordFile
+# says which it is, in State:
+#   missing     no such file;
+#   ok          a JSON object, in Value;
+#   unreadable  there, but Windows refused the read (a file in use is tried again for
+#               up to $RecordReadSeconds first);
+#   invalid     there, but not a JSON object.
+# What follows is each script's: install.ps1 stops before anything is switched, and
+# uninstall.ps1 removes nothing where the record decides (exit 1 for both).
+$RecordReadSeconds = 5
+
+function Read-RecordFile([string]$Path) {
+    $clock = $null
+    $pause = 100
+    while ($true) {
+        try {
+            # Sharing everything, so this read gets in nobody's way.
+            $stream = [IO.FileStream]::new($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read,
+                [IO.FileShare]"ReadWrite, Delete")
+            try {
+                # As Get-Content reads it: by its byte-order mark, or in the system's code page.
+                $text = [IO.StreamReader]::new($stream, [Text.Encoding]::Default, $true).ReadToEnd()
+            } finally { $stream.Dispose() }
+            break
+        } catch {
+            $gone = $false
+            $inUse = $false
+            for ($e = $_.Exception; $e; $e = $e.InnerException) {
+                if ($e -is [IO.FileNotFoundException] -or $e -is [IO.DirectoryNotFoundException]) { $gone = $true }
+                # In use: a sharing violation (0x80070020) or a lock violation (0x80070021).
+                if ($e -is [IO.IOException] -and @(0x80070020, 0x80070021) -contains $e.HResult) { $inUse = $true }
+            }
+            if ($gone) { return [pscustomobject]@{ State = "missing"; Value = $null } }
+            if ($null -eq $clock) { $clock = [Diagnostics.Stopwatch]::StartNew() }
+            $left = $RecordReadSeconds * 1000 - $clock.ElapsedMilliseconds
+            if (-not $inUse -or $left -le 0) { return [pscustomobject]@{ State = "unreadable"; Value = $null } }
+            Start-Sleep -Milliseconds ([Math]::Min($pause, $left))
+            $pause = [Math]::Min($pause * 2, 1000)
+        }
+    }
+    # An object's text starts with {, since PowerShell 7's ConvertFrom-Json reads a
+    # one-item list as its item.
+    $value = $null
+    if ($text -match '\A[ \t\r\n]*\{') {
+        try { $value = ConvertFrom-Json -InputObject $text } catch { $value = $null }
+    }
+    if ($value -isnot [Management.Automation.PSCustomObject]) { return [pscustomobject]@{ State = "invalid"; Value = $null } }
+    return [pscustomobject]@{ State = "ok"; Value = $value }
+}
+
 # -- end of the shared machine section ----------------------------------------------------
 
 # -- machine mode: the install (#111 B6b) ---------------------------------------------
@@ -1420,9 +1520,53 @@ function New-MachineRoot([string]$Root) {
     [void][IO.Directory]::CreateDirectory($Root, (Get-MachineRootSecurity))
 }
 
+# The install's records, read strictly (audit of 312d9a73, M5). A machine run decides
+# from current.json and each installed version's version.json which version is
+# previous, which versions are kept and whether the runtime firewall rules are kept.
+# A record that is there but cannot be read (any account can hold it open), or does
+# not hold a JSON object, is therefore never taken for a missing one: the run stops
+# (exit 1) and says which record, before anything is switched. Each record is read
+# once from when the run holds its lock (Start-MachineRun empties $script:RecordCache)
+# and that reading serves the rest of the run, so a record held later cannot change
+# what the run decides or stop it part way through the switch.
+function Stop-AtRecord([string]$What, [string]$State) {
+    if ($State -eq "unreadable") {
+        Stop-Install 1 ("$What is there but could not be read (another program may have it open), so the current " +
+            "version was not changed. Run this again; if it keeps happening, ask IT to check this computer.")
+    }
+    Stop-Install 1 ("$What is there but does not hold a JSON object, so the current version was not changed. " +
+        "It is never repaired silently: ask IT to check this computer.")
+}
+
+# current.json as an object, or $null when there is none.
 function Read-InstallRecord([string]$File) {
-    if (-not [IO.File]::Exists($File)) { return $null }
-    try { return Get-Content -LiteralPath $File -Raw | ConvertFrom-Json } catch { return $null }
+    $known = $script:RecordCache[$File]
+    if ($known) { return $known }
+    $read = Read-RecordFile $File
+    if ($read.State -eq "missing") { return $null }
+    if ($read.State -ne "ok") { Stop-AtRecord "The install record (current.json)" $read.State }
+    $script:RecordCache[$File] = $read.Value
+    return $read.Value
+}
+
+# The version.json of the version in $Dir (a plain version name, Test-OwnVersion) as
+# an object, or $null when it has gone.
+function Read-VersionRecord([IO.DirectoryInfo]$Dir) {
+    $file = [IO.Path]::Combine($Dir.FullName, "version.json")
+    $known = $script:RecordCache[$file]
+    if ($known) { return $known }
+    $read = Read-RecordFile $file
+    if ($read.State -eq "missing") { return $null }
+    if ($read.State -ne "ok") { Stop-AtRecord "The version.json of version $($Dir.Name)" $read.State }
+    $script:RecordCache[$file] = $read.Value
+    return $read.Value
+}
+
+# Every record the run decides from, read now: current.json and the version.json of
+# each installed version.
+function Read-MachineRecord {
+    [void](Read-InstallRecord ([IO.Path]::Combine($Options.InstallDir, "current.json")))
+    [void](Get-InstalledSlot)
 }
 
 # Unpacked packages left by a run that stopped (staging-<32 hex digits>): removed,
@@ -1621,10 +1765,16 @@ $RuntimePrograms = @("python.exe", "pythonw.exe")
 # not the graphics card components'; AllowModelDownloads at 0 stops both (#455).
 $RuntimeBlockPolicies = @("AllowModelDownloads", "AllowGpuComponent")
 
-# Whether this run keeps the rules: the switch, or an earlier run's choice in the record.
+# Whether this run keeps the rules: the switch, or an earlier run's choice in the
+# record, or any rule already in the group (audit of 312d9a73, M5). The last means a
+# record that has lost the choice cannot leave a new version unblocked beside versions
+# that are blocked: the choice is only ever turned off by the machine uninstall, which
+# removes the group. The group is read only when the first two say no; where it cannot
+# be read (Windows Firewall stopped, say) the record alone decides.
 function Test-RuntimeBlockChosen($Was) {
     if ($Options.BlockRuntimeNetwork) { return $true }
-    return [bool]($Was -and $Was.block_runtime_network -is [bool] -and $Was.block_runtime_network)
+    if ($Was -and $Was.block_runtime_network -is [bool] -and $Was.block_runtime_network) { return $true }
+    try { return (@((Get-RuntimeRule).Keys).Count -gt 0) } catch { return $false }
 }
 
 # A rule's name: the group, the version and the program, so a throwaway group in the
@@ -1784,12 +1934,16 @@ function Exit-MachineTemp {
 # time; then, under it, the permissions of everything beneath the folder (before
 # anything else is written); then the log, leftovers removed, the run's temporary
 # folder, and a switch that stopped part way put right. Nothing changes while the
-# app runs for anyone (exit 3).
+# app runs for anyone (exit 3), or while one of the install's records is there but
+# cannot be read (exit 1, Read-MachineRecord): what was read before the lock is not
+# relied on.
 function Start-MachineRun([string]$Step) {
     Enter-InstallLock
+    $script:RecordCache = @{}
     Assert-MachinePermission $Options.InstallDir
     Start-InstallRun $Step
     Test-AppRunning
+    Read-MachineRecord
     Remove-StagingLeftover
     Enter-MachineTemp
     Repair-CurrentLink
@@ -1829,8 +1983,10 @@ function Invoke-MachineInstall {
     Write-Step "Installing $AppName $version for everyone on this computer..."
     Set-InstallStep "copy"
     $target = [IO.Path]::Combine($root, "versions", $version)
-    if ((Test-OwnVersion ([IO.DirectoryInfo]::new($target))) -and -not (Get-PackageProblem $target)) {
-        # The same version, intact: nothing is copied, the rest is registered again.
+    if ((Test-OwnVersion ([IO.DirectoryInfo]::new($target))) -and (Test-SameManifest $target $package) -and
+        -not (Get-PackageProblem $target)) {
+        # The same version, intact and this package's own files (its manifest is the
+        # package's, byte for byte): nothing is copied, the rest is registered again.
         Copy-Item -LiteralPath (Join-Path $target "uninstall.ps1") -Destination (Join-Path $root "uninstall.ps1") -Force
         Set-InheritedOnly (Join-Path $root "uninstall.ps1")
     } else {
@@ -1839,6 +1995,9 @@ function Invoke-MachineInstall {
         $target = Install-Version $staging $version
     }
     Set-InstallStep "switch"
+    # The new version's version.json too, before its rules and the switch: one that
+    # cannot be read stops the run here, with the earlier version still current.
+    Read-MachineRecord
     $was = Read-InstallRecord ([IO.Path]::Combine($root, "current.json"))
     $wasVersion = if ($was) { Get-VersionValue $was.version } else { $null }
     $previous = if ($wasVersion -and $wasVersion -ceq $version) { Get-VersionValue $was.previous } else { $wasVersion }
@@ -1985,6 +2144,7 @@ function Clear-InstallRun {
     $script:StagedCopy = $null
     if ($script:TempExtract) { try { Remove-OwnFolder $script:TempExtract } catch { } }
     $script:TempExtract = $null
+    $script:RecordCache = @{}
     Exit-MachineTemp
     Exit-InstallLock
 }
