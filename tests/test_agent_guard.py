@@ -2310,6 +2310,22 @@ class HookProcessTests(unittest.TestCase):
                         else:
                             target.unlink()
         self.assertEqual(0, run(shell("git status"))[0])         # and absent again, allows
+        # A project folder that can be passed through but not listed (chmod 711, which
+        # the guard allows) still has its hook found, so the look for extracted must
+        # fail closed: .NET's IgnoreInaccessible would otherwise return no entries
+        # (#573 re-review). GitHub's runner user is not root, so this bites on CI; as
+        # root, listing is never refused, so only this subtest skips there (Linux runs
+        # without --strict-skips, which accepts any skip reason).
+        with self.subTest(project_mode="0o311"):
+            if os.geteuid() == 0:
+                self.skipTest("the test cannot show the property when run as root")
+            project.chmod(0o311)
+            try:
+                code, stderr = run(shell("git status"))
+                self.assertEqual(2, code, stderr)
+                self.assertIn("or cannot be looked in", stderr)
+            finally:
+                project.chmod(0o755)
         # No usable CLAUDE_PROJECT_DIR blocks.
         for value in (unset, "", " ", "\t", "0", ".", "./", "tests", "~", f" {project}",
                       str(project / "no-such-folder"), str(ROOT / "AGENTS.md"), "C:", "\\",
@@ -2368,14 +2384,15 @@ UNIX_HOOK_PREFIX = (
     r"a Linux sandbox (AGENTS.md, P2)'); exit 2 }; $x = $true; try { $x = "
     r"[System.IO.Directory]::GetFileSystemEntries([System.IO.Path]::GetFullPath($d), "
     r"'extracted', [System.IO.EnumerationOptions]@{ MatchCasing = 'CaseInsensitive'; "
-    r"AttributesToSkip = 0 }).Length -gt 0 } catch { $x = $true }; if ($x) { "
-    r"[Console]::Error.WriteLine('private_data_guard: CLAUDE_PROJECT_DIR holds an extracted/ "
-    r"folder or file, which may hold real meeting content, so every call is blocked on Linux; "
-    r"remove it or run the agent on Windows (AGENTS.md, P2)'); exit 2 }; if ($h.Length -lt "
-    r"260 -and -not (Test-Path -LiteralPath $h)) { exit 0 }; $p = Get-Command python3 "
-    r"-CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if "
-    r"(-not $p) { [Console]::Error.WriteLine('private_data_guard: python3 is not on PATH, so "
-    r"this call is blocked; put Python on PATH to use the agent (AGENTS.md, P2)'); exit 2 }; "
+    r"AttributesToSkip = 0; IgnoreInaccessible = $false }).Length -gt 0 } catch { $x = $true "
+    r"}; if ($x) { [Console]::Error.WriteLine('private_data_guard: CLAUDE_PROJECT_DIR holds "
+    r"an extracted/ folder or file, which may hold real meeting content, or cannot be looked "
+    r"in, so every call is blocked on Linux; remove it, make the folder readable, or run the "
+    r"agent on Windows (AGENTS.md, P2)'); exit 2 }; if ($h.Length -lt 260 -and -not "
+    r"(Test-Path -LiteralPath $h)) { exit 0 }; $p = Get-Command python3 -CommandType "
+    r"Application -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $p) { "
+    r"[Console]::Error.WriteLine('private_data_guard: python3 is not on PATH, so this call is "
+    r"blocked; put Python on PATH to use the agent (AGENTS.md, P2)'); exit 2 }; "
     r"$global:LASTEXITCODE = 1; & $p.Source $h; if ($global:LASTEXITCODE -eq 0) { exit 0 }; "
     r"exit 2 }; ")
 
@@ -2473,6 +2490,7 @@ class SettingsTests(unittest.TestCase):
                       "[System.IO.File]::Exists('/proc/sys/fs/binfmt_misc/WSLInterop-late') -or "
                       r"$m -match '(?m)^\S+ \S+ (?:drvfs|\S+ \S*aname=drvfs)') { ",
                       "$x = $true; try { $x = [System.IO.Directory]::GetFileSystemEntries(",
+                      "IgnoreInaccessible = $false }",
                       "} catch { $x = $true }; if ($x) { "):
             with self.subTest(check=check):
                 self.assertIn(check, unix)
