@@ -11,6 +11,7 @@ import io
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -140,6 +141,32 @@ class FileToolTests(unittest.TestCase):
                         tool("Edit", file_path=str(ROOT / "extracted" / "a" / "b.txt")),
                         tool("Glob", pattern="extracted/**"),
                         tool("Grep", pattern="anything", path="extracted")):
+            with self.subTest(payload=payload):
+                self.assertIsNotNone(guard.decide(payload))
+
+    def test_extracted_paths_as_this_system_spells_them_are_blocked(self):
+        # The hook also runs on Linux (a Sekreton sandbox), where these are POSIX
+        # paths; on Windows they are drive paths. Absolute, relative and climbing
+        # (..) paths into a checkout's extracted/ folder, from the file tools and the
+        # shells. The guard leaves a .. to the system, which on Linux needs the
+        # folder before it to exist (workspace/ does; the hook's header lists the
+        # gap).
+        extracted = ROOT / "extracted" / "notes.md"
+        climbed = ROOT / "workspace" / ".." / "extracted" / "notes.md"
+        for payload in (tool("Read", file_path=str(extracted)),
+                        tool("Read", file_path=str(climbed)),
+                        tool("Read", cwd=ROOT / "workspace",
+                             file_path=os.path.join("..", "extracted", "notes.md")),
+                        tool("Edit", file_path=str(climbed), old_string="a", new_string="b"),
+                        tool("Write", file_path=str(ROOT / "extracted" / "new.md"), content="x"),
+                        tool("Glob", path=str(ROOT / "extracted"), pattern="*.md"),
+                        tool("Grep", pattern="x", path=str(climbed.parent)),
+                        shell(f'cat "{extracted}"'),
+                        shell(f'cat "{climbed}"'),
+                        shell("cat workspace/../extracted/notes.md"),
+                        shell(f'cp -r "{ROOT / "extracted"}" copy'),
+                        shell("tar czf notes.tgz extracted"),
+                        shell("python3 -c \"print(open('extracted/notes.md').read())\"")):
             with self.subTest(payload=payload):
                 self.assertIsNotNone(guard.decide(payload))
 
@@ -2175,6 +2202,113 @@ class HookProcessTests(unittest.TestCase):
                                             capture_output=True, text=True, timeout=60, env=env)
                     self.assertEqual(2, result.returncode, result.stderr)
 
+    def test_configured_command_on_linux_runs_the_guard_and_fails_closed(self):
+        # Sekreton runs agents in Linux sandboxes. There "shell": "powershell" runs the
+        # same command in PowerShell 7 (pwsh), whose branch for Unix systems runs the
+        # same guard with python3. It blocks when CLAUDE_PROJECT_DIR is not an absolute
+        # path to an existing folder, on WSL or wherever Windows drives are mounted
+        # (the guard's checks of local AppData need Windows), when /proc/mounts cannot
+        # be read, and when python3 is missing or fails; it allows only when the guard
+        # exits 0, or, as on Windows, when the hook file is absent from an existing
+        # folder. CI's Linux job has pwsh, so there this test must run.
+        if sys.platform == "win32":
+            self.skipTest("the branch for Unix systems does not run on Windows")
+        found = shutil.which("pwsh")
+        if not found:
+            if os.environ.get("GITHUB_ACTIONS") == "true":
+                self.fail("pwsh is missing on this runner, so the Unix branch went untested")
+            self.skipTest("PowerShell 7 (pwsh) not installed")
+        pwsh = os.path.realpath(found)
+        settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        clean = {k: v for k, v in os.environ.items()
+                 if k not in ("CLAUDE_PROJECT_DIR", "WSL_DISTRO_NAME", "WSL_INTEROP")}
+        unset = object()
+
+        def run(payload, project=ROOT, **extra):
+            env = {**clean, **extra}
+            if project is not unset:
+                env["CLAUDE_PROJECT_DIR"] = str(project)
+            data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+            result = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command",
+                                     command], input=data, capture_output=True, timeout=60,
+                                    env=env)
+            return result.returncode, result.stderr.decode("utf-8", "replace")
+
+        # On WSL every call blocks, so only that can be checked there.
+        try:
+            mounts = Path("/proc/mounts").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            mounts = None
+        if mounts is None or " drvfs " in mounts or "aname=drvfs" in mounts or any(
+                Path("/proc/sys/fs/binfmt_misc", name).exists()
+                for name in ("WSLInterop", "WSLInterop-late")):
+            code, stderr = run(shell("git status"))
+            self.assertEqual(2, code, stderr)
+            self.assertIn("WSL", stderr)
+            self.skipTest("WSL or mounted Windows drives: every call blocks here (checked)")
+        # The guard decides, and its exit code and input pass through pwsh.
+        for payload, expected in ((shell("git add meeting.m4a"), 2), (shell("git status"), 0)):
+            with self.subTest(command=payload["tool_input"]["command"]):
+                self.assertEqual(expected, run(payload)[0])
+        for text in ("cat /c/Users/someone/AppData/Local/Unminute/workspace/a.json # "
+                     + "x" * 25000 + " M\u0101ori",
+                     "cat /c/Users/someone/AppData/Local/Unminute/workspace/a.json # M\u0101ori"):
+            with self.subTest(length=len(text)):
+                data = json.dumps(shell(text), ensure_ascii=False).encode("utf-8")
+                self.assertEqual(2, run(data)[0])
+        # Paths into a checkout's extracted/ folder as Linux spells them.
+        for payload in (tool("Read", file_path=str(ROOT / "extracted" / "notes.md")),
+                        tool("Read", cwd=ROOT / "workspace", file_path="../extracted/notes.md"),
+                        shell(f"cat {ROOT}/workspace/../extracted/notes.md")):
+            with self.subTest(payload=payload):
+                code, stderr = run(payload)
+                self.assertEqual(2, code, stderr)
+                self.assertIn("extracted/", stderr)
+        # A folder with no hook file (a branch from before it) allows, as on Windows.
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertEqual(0, run(shell("git add meeting.m4a"), project=empty)[0])
+        # No usable CLAUDE_PROJECT_DIR blocks.
+        for value in (unset, "", " ", "\t", "0", ".", "./", "tests", "~", f" {ROOT}",
+                      str(ROOT / "no-such-folder"), str(ROOT / "AGENTS.md"), "C:", "\\",
+                      r"C:\Users", f"file://{ROOT}"):
+            with self.subTest(project_dir="unset" if value is unset else value):
+                code, stderr = run(shell("git status"), project=value)
+                self.assertEqual(2, code, stderr)
+                self.assertIn("does not name a folder", stderr)
+        # WSL, named by its variables, blocks.
+        for name, value in (("WSL_DISTRO_NAME", "Ubuntu"), ("WSL_INTEROP", "/run/WSL/1_interop")):
+            with self.subTest(variable=name):
+                code, stderr = run(shell("git status"), **{name: value})
+                self.assertEqual(2, code, stderr)
+                self.assertIn("WSL", stderr)
+        # No python3 on PATH, or one that fails before the guard decides, blocks.
+        with tempfile.TemporaryDirectory() as bare:
+            code, stderr = run(shell("git status"), PATH=bare)
+            self.assertEqual(2, code, stderr)
+            self.assertIn("python3 is not on PATH", stderr)
+            fake = Path(bare, "python3")
+            for exit_code in (1, 3):
+                with self.subTest(python3_exits=exit_code):
+                    fake.write_text(f"#!/bin/sh\nexit {exit_code}\n", encoding="ascii")
+                    fake.chmod(0o755)
+                    self.assertEqual(2, run(shell("git status"), PATH=bare)[0])
+
+
+# The Windows hook command as it stood before the branch for Unix systems was put in
+# front of it (#363's command). Windows runs it unchanged, byte for byte.
+WINDOWS_HOOK_COMMAND = (
+    r"$d = $env:CLAUDE_PROJECT_DIR; $h = $null; try { if ($d -match "
+    r"'^([A-Za-z]:[\\/]|\\\\[^\\/?.])' -and [System.IO.Directory]::Exists($d)) { $h = "
+    r"[System.IO.Path]::Combine([System.IO.Path]::GetFullPath($d), "
+    r"'.claude/hooks/private_data_guard.py') } } catch { $h = $null }; if (-not $h) { "
+    r"[Console]::Error.WriteLine('private_data_guard: CLAUDE_PROJECT_DIR does not name a "
+    r"folder, so this call is blocked (AGENTS.md, P2)'); exit 2 }; if ($h.Length -lt 260 -and "
+    r"-not (Test-Path -LiteralPath $h)) { exit 0 }; if (-not (Get-Command python -ErrorAction "
+    r"SilentlyContinue)) { [Console]::Error.WriteLine('private_data_guard: python is not on "
+    r"PATH, so this call is blocked; put Python on PATH to use the agent (AGENTS.md, P2)'); "
+    r"exit 2 }; python $h; if ($LASTEXITCODE -eq 0) { exit 0 }; exit 2")
+
 
 class SettingsTests(unittest.TestCase):
     def test_settings_deny_private_paths_and_run_the_hook(self):
@@ -2212,6 +2346,48 @@ class SettingsTests(unittest.TestCase):
         matched = set(entry["matcher"].split("|"))
         self.assertEqual(set(), (set(guard.FILE_TOOLS) | set(guard.SHELL_TOOLS)) - matched)
         self.assertIn("Monitor", matched)
+
+    def test_windows_command_is_unchanged_behind_a_branch_for_unix(self):
+        # Claude Code runs the one hook entry on every system, and has no field that
+        # limits an entry to one. So the command starts with a branch that runs only
+        # where .NET reports a Unix system (Linux, a Sekreton sandbox) and always exits;
+        # Windows reports Win32NT, skips it, and runs the Windows command, unchanged.
+        settings = json.loads((ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+        command = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertTrue(command.endswith(WINDOWS_HOOK_COMMAND))
+        unix = command[:-len(WINDOWS_HOOK_COMMAND)]
+        self.assertTrue(unix.startswith(
+            "if ([System.Environment]::OSVersion.Platform -eq 'Unix') { "))
+        self.assertTrue(unix.endswith(
+            "python3 $h; if ($LASTEXITCODE -eq 0) { exit 0 }; exit 2 }; "))
+        # Its braces balance, so no part of the Windows command is inside it.
+        self.assertEqual(unix.count("{"), unix.count("}"))
+        # It never reads the hook input, which is the guard's.
+        for reader in ("$input", "[Console]::In", "ReadToEnd", "Read-Host", "$stdin"):
+            self.assertNotIn(reader, unix)
+        # Every way out is 2 (block) or 0 (allow), and 0 only twice: no hook file in an
+        # existing folder, and the guard's own 0.
+        self.assertEqual(len(re.findall(r"\bexit\b", unix)),
+                         len(re.findall(r"\bexit [02]\b", unix)))
+        self.assertEqual(2, unix.count("exit 0"))
+        # Fail closed (DEC-066), before anything allows: no absolute path to an
+        # existing folder; WSL, mounted Windows drives or an unreadable /proc/mounts;
+        # no python3. Then any exit of the guard but 0 becomes 2.
+        allow = unix.index("exit 0")
+        for check in ("$d -match '^/' -and [System.IO.Directory]::Exists($d)",
+                      "if (-not $h) {",
+                      "[System.IO.File]::ReadAllText('/proc/mounts')", "$null -eq $m",
+                      "$env:WSL_DISTRO_NAME", "$env:WSL_INTEROP",
+                      "'/proc/sys/fs/binfmt_misc/WSLInterop'",
+                      "'/proc/sys/fs/binfmt_misc/WSLInterop-late'",
+                      r"$m -match '(?m)^\S+ \S+ (?:drvfs|\S+ \S*aname=drvfs)'"):
+            with self.subTest(check=check):
+                self.assertIn(check, unix)
+                self.assertLess(unix.index(check), allow)
+        self.assertIn("if ($h.Length -lt 260 -and -not (Test-Path -LiteralPath $h)) { exit 0 }",
+                      unix)
+        self.assertIn("if (-not (Get-Command python3 -CommandType Application -ErrorAction "
+                      "SilentlyContinue)) {", unix)
 
     def test_hook_header_and_t34_list_the_same_powershell_gaps(self):
         # The hook's header and docs/SECURITY_MODEL.md T34 both list the guard's
