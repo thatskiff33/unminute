@@ -2129,12 +2129,12 @@ class HookProcessTests(unittest.TestCase):
     def test_configured_command_blocks_through_powershell(self):
         # Runs the exact command from settings.json the way Claude Code does with
         # "shell": "powershell". Catches the exit code being lost (2 becoming 1)
-        # and stdin not reaching Python. Windows only, where the hook runs: the
-        # command accepts only a drive or network path for CLAUDE_PROJECT_DIR (#363
-        # review R1), so on Linux's pwsh every call blocks. The Windows CI job runs
-        # with --strict-skips, so this test cannot be skipped there.
+        # and stdin not reaching Python. Windows only: its part of the command accepts
+        # only a drive or network path for CLAUDE_PROJECT_DIR (#363 review R1), and
+        # elsewhere the branch for Unix systems runs instead (the next test). The
+        # Windows CI job runs with --strict-skips, so this test cannot be skipped there.
         if sys.platform != "win32":
-            self.skipTest("the hook command runs on Windows only")
+            self.skipTest("the Windows part of the hook command runs on Windows only")
         shell_exe = shutil.which("powershell") or shutil.which("pwsh")
         if not shell_exe:
             self.skipTest("PowerShell not installed")
@@ -2370,17 +2370,19 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"\bexit\b", unix)),
                          len(re.findall(r"\bexit [02]\b", unix)))
         self.assertEqual(2, unix.count("exit 0"))
+        # Three checks block with a reason: the folder, WSL, and python3.
+        self.assertEqual(3, unix.count("(AGENTS.md, P2)'); exit 2 }"))
         # Fail closed (DEC-066), before anything allows: no absolute path to an
         # existing folder; WSL, mounted Windows drives or an unreadable /proc/mounts;
         # no python3. Then any exit of the guard but 0 becomes 2.
         allow = unix.index("exit 0")
-        for check in ("$d -match '^/' -and [System.IO.Directory]::Exists($d)",
-                      "if (-not $h) {",
-                      "[System.IO.File]::ReadAllText('/proc/mounts')", "$null -eq $m",
-                      "$env:WSL_DISTRO_NAME", "$env:WSL_INTEROP",
-                      "'/proc/sys/fs/binfmt_misc/WSLInterop'",
-                      "'/proc/sys/fs/binfmt_misc/WSLInterop-late'",
-                      r"$m -match '(?m)^\S+ \S+ (?:drvfs|\S+ \S*aname=drvfs)'"):
+        for check in ("try { if ($d -match '^/' -and [System.IO.Directory]::Exists($d)) { ",
+                      "if (-not $h) { ",
+                      "try { $m = [System.IO.File]::ReadAllText('/proc/mounts') } catch { ",
+                      "if ($null -eq $m -or $env:WSL_DISTRO_NAME -or $env:WSL_INTEROP -or "
+                      "[System.IO.File]::Exists('/proc/sys/fs/binfmt_misc/WSLInterop') -or "
+                      "[System.IO.File]::Exists('/proc/sys/fs/binfmt_misc/WSLInterop-late') -or "
+                      r"$m -match '(?m)^\S+ \S+ (?:drvfs|\S+ \S*aname=drvfs)') { "):
             with self.subTest(check=check):
                 self.assertIn(check, unix)
                 self.assertLess(unix.index(check), allow)
