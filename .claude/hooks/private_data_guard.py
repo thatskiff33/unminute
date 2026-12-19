@@ -239,7 +239,9 @@
 # where a drvfs mount is present (WSL's variables or binfmt entry, a drvfs mount),
 # or when /proc/mounts cannot be read; when that folder holds anything named
 # extracted (a folder, a file or a link, in any case) or cannot be looked in; or
-# when python3 is not on PATH. It skips the guard when its file is absent, as
+# when python3 is not on PATH. That check matches the exact name extracted in any
+# case, not names that only start with it (extracted.bak, Extracted.txt), as the
+# guard itself names the data folder. It skips the guard when its file is absent, as
 # above; otherwise it sets $LASTEXITCODE to 1, runs the python3 program PATH names
 # by its path (so a profile cannot leave the code at 0 or put a function in its
 # place), and turns any exit but 0 into 2. Without PowerShell, Claude Code cannot
