@@ -129,8 +129,12 @@ becomes a row in the table above, with the next free ID and that pull request as
   accept or refuse: (1) keep the one hook entry with `"shell": "powershell"`, and the Windows
   command byte for byte, behind a branch that runs only where .NET reports a Unix system;
   (2) on Linux that branch runs the same guard, unchanged, with `python3`, and fails closed as on
-  Windows (DEC-066); it also blocks on WSL, wherever Windows drives are mounted, and when
-  `/proc/mounts` cannot be read; (3) a Linux sandbox needs PowerShell 7 (`pwsh`), which comes
-  from Microsoft's package repository and is not in Debian's or Ubuntu's own archives, and
-  `python3`; setting that up in Sekreton is outside this change; (4) the Linux gaps T34 lists
-  are accepted for sandboxes, which hold no `extracted/` folder and no live workspace.
+  Windows (DEC-066); it also blocks under WSL or where a drvfs mount is present, when
+  `/proc/mounts` cannot be read, and when the folder the session started in holds anything named
+  `extracted`; (3) a Linux sandbox needs PowerShell 7 (`pwsh`), which comes from Microsoft's
+  package repository and is not in Debian's or Ubuntu's own archives, and `python3`; setting that
+  up in Sekreton is outside this change; (4) the Linux gaps T34 lists, for folders outside the
+  one the session started in, are accepted for sandboxes, which hold no live workspace. CI has
+  run the branch through `pwsh` on Ubuntu 24.04
+  ([PR #573](https://github.com/thatskiff33/unminute/pull/573)); it has not run under
+  PowerShell 7 on Windows or in a real Sekreton sandbox.
