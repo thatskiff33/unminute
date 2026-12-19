@@ -74,6 +74,9 @@
 # 60 s timeout blocks the call (Claude Code 2.1.295 and later; earlier versions
 # let such a call through). A checkout with no hook file still allows, so the git
 # command to get back is not blocked; the exact conditions are below ("Exit 2").
+# The same command also runs on Linux (a Sekreton sandbox), in PowerShell 7, by a
+# branch for Unix systems in front of the Windows command, which it leaves as it
+# was; that branch blocks on WSL as well (below).
 # Claude Code lets a call through when a hook runs past its
 # time limit, so time is bounded too (#221 round 1). The common shapes of a
 # long command are read in linear time (a 500 KB heredoc, 40,000 backslashes, 3,000
@@ -170,6 +173,14 @@
 #     checkout of a branch from before the hook existed, which has no hook file
 #     and so runs without the guard (CLAUDE_PROJECT_DIR is the folder the session
 #     started in, also for work in other worktrees);
+#   - on Linux (a Sekreton sandbox), where paths are POSIX paths: a recursive
+#     search or listing of a checkout that holds extracted/ (grep -r, find, ls -R
+#     from the checkout), since that check reads Windows paths only; in a file
+#     tool's path, a .. after a folder that does not exist (nosuch/../extracted/x),
+#     which Linux itself would refuse but a tool that resolves .. as text would
+#     not; and, with no LOCALAPPDATA, a search from the home folder, which only
+#     matters where Windows data is reachable (WSL, blocked whole). A link to
+#     extracted/ is not followed on either system;
 #   - Codex does not run the hook (AGENTS.md P2: review for Codex).
 # Known false positives, which fail closed: from main's check, unminute\workspace
 # as a relative path of its own (ls unminute/workspace from the folder above a
@@ -214,7 +225,14 @@
 # on PATH, skip it when the file is absent from an existing folder (a branch from
 # before it existed; only for a hook path under 260 characters, which Windows
 # PowerShell can test), and turn any exit but 0 into 2 (PowerShell would
-# otherwise report the 2 as a 1).
+# otherwise report the 2 as a 1). Claude Code has no way to give an entry to one
+# system only, so on a Unix system (Linux, with PowerShell 7 installed) a branch in
+# front of that command, which Windows skips, runs instead: it blocks when
+# CLAUDE_PROJECT_DIR is not an absolute path to an existing folder, on WSL or
+# wherever Windows drives are mounted (WSL's variables or binfmt entry, a drvfs
+# mount) or /proc/mounts cannot be read, or when python3 is not on PATH; skips the
+# guard when its file is absent, as above; and turns any exit but 0 into 2. Without
+# PowerShell, Claude Code cannot start the hook, and onFailure blocks every call.
 
 import bisect
 import fnmatch
