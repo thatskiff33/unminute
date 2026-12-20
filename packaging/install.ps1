@@ -86,8 +86,9 @@
   in a group of their own ($FirewallGroup). The choice is kept in current.json
   ("block_runtime_network": true), so later installs, rollbacks and removals
   keep the rules in step with the installed versions without the switch; rules
-  already in the group count as the choice too, so a record that has lost it
-  cannot leave a new version unblocked. The
+  already in the group count as the choice too when an install has a record
+  (current.json), so a record that has lost it cannot leave a new version
+  unblocked; a first install is blocked only by the switch. The
   machine uninstall removes the group. The download process is the same
   program, so the rules also stop model downloads: they are for computers where
   IT stages the models and sets AllowModelDownloads to 0, or AllowUserModels
@@ -564,22 +565,30 @@ function Test-OwnWorkingFolder([IO.DirectoryInfo]$Dir) {
 # version is a JSON string with a plain name, and whose path, if it has one, is
 # <InstallDir>\versions\<version>, as the installer writes it (letter case aside).
 # Anything else there, such as another program's current.json, does not make the
-# folder an install (#297 reviews).
+# folder an install (#297 reviews). Test-InstallRecordObject makes the checks on the
+# object already read from the file in $Folder; Test-InstallRecord reads the file
+# itself. Machine mode reads it once, strictly (Read-InstallRecord), and checks that
+# object, so a file held open between two readings cannot turn a record into
+# "someone else's file" (exit 2) where the run would stop on the record (exit 1).
+function Test-InstallRecordObject($Record, [string]$Folder) {
+    if ($Record -isnot [Management.Automation.PSCustomObject]) { return $false }
+    $version = $Record.version
+    if ($version -isnot [string] -or -not (Test-VersionName $version)) { return $false }
+    if ($null -eq $Record.PSObject.Properties["path"]) { return $true }
+    $path = $Record.path
+    if ($path -isnot [string]) { return $false }
+    $own = [IO.Path]::Combine($Folder, "versions", $version)
+    try { $path = [IO.Path]::GetFullPath($path) } catch { return $false }
+    return [string]::Equals($path, $own, [StringComparison]::OrdinalIgnoreCase)
+}
+
 function Test-InstallRecord([IO.FileInfo]$File) {
     try {
         $text = Get-Content -LiteralPath $File.FullName -Raw
         if ($text -isnot [string] -or $text -notmatch '\A[ \t\r\n]*\{') { return $false }
         $record = ConvertFrom-Json -InputObject $text
     } catch { return $false }
-    if ($record -isnot [Management.Automation.PSCustomObject]) { return $false }
-    $version = $record.version
-    if ($version -isnot [string] -or -not (Test-VersionName $version)) { return $false }
-    if ($null -eq $record.PSObject.Properties["path"]) { return $true }
-    $path = $record.path
-    if ($path -isnot [string]) { return $false }
-    $own = [IO.Path]::Combine($File.DirectoryName, "versions", $version)
-    try { $path = [IO.Path]::GetFullPath($path) } catch { return $false }
-    return [string]::Equals($path, $own, [StringComparison]::OrdinalIgnoreCase)
+    return Test-InstallRecordObject $record $File.DirectoryName
 }
 
 # The installer writes and removes only inside a folder that is new, empty, an install
@@ -617,9 +626,11 @@ function Assert-InstallFolder([string]$Dir) {
         elseif ($isDir -ne (@("versions", "logs") -contains $item.Name)) { $foreign++ }
         elseif ($item.Name -eq "current.json") {
             # Machine mode: a record that is there but cannot be read, or holds no JSON
-            # object, stops the run here (exit 1); it is not someone else's file.
-            if ($Options.Machine) { [void](Read-InstallRecord $item.FullName) }
-            if (Test-InstallRecord $item) { $install = $true } else { $foreign++ }
+            # object, stops the run here (exit 1); it is not someone else's file. The
+            # record is read once, and that object is the one checked.
+            if ($Options.Machine) { $isInstall = Test-InstallRecordObject (Read-InstallRecord $item.FullName) $item.DirectoryName }
+            else { $isInstall = Test-InstallRecord $item }
+            if ($isInstall) { $install = $true } else { $foreign++ }
         }
         elseif ($item.Name -eq "uninstall.ps1") { $uninstaller = $true }
         elseif ($item.Name -eq "versions") { $versions = $item }
@@ -1766,14 +1777,19 @@ $RuntimePrograms = @("python.exe", "pythonw.exe")
 $RuntimeBlockPolicies = @("AllowModelDownloads", "AllowGpuComponent")
 
 # Whether this run keeps the rules: the switch, or an earlier run's choice in the
-# record, or any rule already in the group (audit of 312d9a73, M5). The last means a
-# record that has lost the choice cannot leave a new version unblocked beside versions
-# that are blocked: the choice is only ever turned off by the machine uninstall, which
-# removes the group. The group is read only when the first two say no; where it cannot
-# be read (Windows Firewall stopped, say) the record alone decides.
+# record, or, for an install that already has a record, any rule already in the group
+# (audit of 312d9a73, M5). The last means a record that has lost the choice cannot
+# leave a new version unblocked beside versions that are blocked: the choice is only
+# ever turned off by the machine uninstall, which removes the group. The group is read
+# only when the first two say no and there is a record ($Was) to have lost the choice:
+# on a fresh install, with no current.json, rules left in the group by an earlier
+# install, a failed uninstall or IT's own rules under that group name do not turn the
+# block on, only the switch does. Where the group cannot be read (Windows Firewall
+# stopped, say) the record alone decides.
 function Test-RuntimeBlockChosen($Was) {
     if ($Options.BlockRuntimeNetwork) { return $true }
-    if ($Was -and $Was.block_runtime_network -is [bool] -and $Was.block_runtime_network) { return $true }
+    if (-not $Was) { return $false }
+    if ($Was.block_runtime_network -is [bool] -and $Was.block_runtime_network) { return $true }
     try { return (@((Get-RuntimeRule).Keys).Count -gt 0) } catch { return $false }
 }
 

@@ -115,10 +115,11 @@ Describe "install.ps1 -Machine" {
 
         function Get-Current { return (Split-Path -Leaf (Get-LinkTarget (Join-Path $script:Root "current"))) }
 
-        # The script's own Move-RecordFile and Set-InheritedOnly under second names, taken
-        # before any stand-in, so a test can stand either in with "something first, or
-        # after, and the real function" (the record tests below).
+        # The script's own Move-RecordFile, Read-InstallRecord and Set-InheritedOnly under
+        # second names, taken before any stand-in, so a test can stand any of them in with
+        # "something first, or after, and the real function" (the record tests below).
         Set-Item -Path function:Move-RecordFileAsWritten -Value (Get-Command Move-RecordFile).ScriptBlock
+        Set-Item -Path function:Read-InstallRecordAsWritten -Value (Get-Command Read-InstallRecord).ScriptBlock
         Set-Item -Path function:Set-InheritedOnlyAsWritten -Value (Get-Command Set-InheritedOnly).ScriptBlock
     }
 
@@ -857,16 +858,42 @@ Describe "install.ps1 -Machine" {
             (Get-Record).block_runtime_network | Should -BeTrue
         }
 
-        # Since the audit of 312d9a73 (M5) a run without the choice reads the group, once,
-        # to see whether rules are already there; it still adds, changes and removes none.
+        # Since the audit of 312d9a73 (M5) a run without the choice, on an install that
+        # has a record, reads the group, once, to see whether rules are already there; it
+        # still adds, changes and removes none. A first install has no record to have lost
+        # the choice, so it reads no group.
         It "adds, changes and removes no firewall rule, and records no choice, when it was never made" {
             Invoke-TestInstall (New-TestZip "1.0.0")
+            Should -Invoke Get-RuntimeRule -Times 0 -Exactly
             Invoke-TestInstall (New-TestZip "1.1.0")
-            Should -Invoke Get-RuntimeRule -Times 2 -Exactly
+            Should -Invoke Get-RuntimeRule -Times 1 -Exactly
             Should -Invoke Add-RuntimeRule -Times 0 -Exactly
             Should -Invoke Remove-RuntimeRule -Times 0 -Exactly
             Should -Invoke Get-FirewallProfileState -Times 0 -Exactly
             @((Get-Record).PSObject.Properties.Name) | Should -Not -Contain "block_runtime_network"
+        }
+
+        # Review of the audit M5 fix (L2): rules in the group stand for a choice only when
+        # a record exists that may have lost it. On a fresh install, with no current.json,
+        # rules left by an earlier install, a stopped uninstall or anyone's own rules under
+        # the group's name do not switch the block on: only -BlockRuntimeNetwork does.
+        It "does not take rules left in the group for the choice on a fresh install, and leaves them alone" {
+            $script:Rules["$FirewallGroup 0.1.0 python.exe"] = "C:\gone\python.exe"
+            Invoke-TestInstall (New-TestZip "1.0.0")
+            Get-Current | Should -BeExactly "1.0.0"
+            Should -Invoke Get-RuntimeRule -Times 0 -Exactly
+            Should -Invoke Add-RuntimeRule -Times 0 -Exactly
+            Should -Invoke Remove-RuntimeRule -Times 0 -Exactly
+            Should -Invoke Get-FirewallProfileState -Times 0 -Exactly
+            Get-RuleList | Should -BeExactly "0.1.0 python.exe"
+            @((Get-Record).PSObject.Properties.Name) | Should -Not -Contain "block_runtime_network"
+        }
+
+        It "still blocks a fresh install that has leftover rules in the group when the switch is given" {
+            $script:Rules["$FirewallGroup 0.1.0 python.exe"] = "C:\gone\python.exe"
+            Invoke-TestInstall (New-TestZip "1.0.0") @{ BlockRuntimeNetwork = $true }
+            Get-RuleList | Should -BeExactly "1.0.0 python.exe,1.0.0 pythonw.exe"
+            (Get-Record).block_runtime_network | Should -BeTrue
         }
 
         # Audit of 312d9a73, M5: rules already in the group count as the choice, so a
@@ -1173,6 +1200,29 @@ Describe "install.ps1 -Machine" {
             Get-Kept | Should -BeExactly "1.0.0"
         }
 
+        # Review of the audit M5 fix (L1): the folder check read current.json twice, the
+        # second time with Get-Content, which a file held open in between fails. That read
+        # failing made the record "someone else's file" (exit 2). The check now uses the
+        # object the strict reading returned, so the run goes on to the next reading under
+        # the lock, which stops on the held record (exit 1) as every other run does.
+        It "stops with exit 1, not as someone else's folder (exit 2), when current.json is held open just after the folder check read it" {
+            Invoke-TestInstall (New-TestZip "1.0.0")
+            $script:RecordFile = Join-Path $script:Root "current.json"
+            # Held after the first reading only (the folder check's); the next, under the
+            # lock, is the real one and meets the held file.
+            Mock Read-InstallRecord {
+                $read = Read-InstallRecordAsWritten $File
+                Open-Held $script:RecordFile
+                $read
+            }
+            try { { Invoke-TestInstall (New-TestZip "1.1.0") } | Should -Throw "STOP 1" }
+            finally { Close-Held }
+            @($script:Stops).Count | Should -Be 1
+            $script:Stops[0] | Should -BeLike "1 The install record (current.json) is there but could not be read*"
+            Get-Current | Should -BeExactly "1.0.0"
+            Get-Kept | Should -BeExactly "1.0.0"
+        }
+
         It "still takes a current.json that is someone else's JSON object for someone else's file (exit 2)" {
             Invoke-TestInstall (New-TestZip "1.0.0")
             [IO.File]::WriteAllText((Join-Path $script:Root "current.json"), '{"name": "another program"}')
@@ -1225,7 +1275,10 @@ Describe "install.ps1 -Machine" {
             } else {
                 [IO.File]::WriteAllText($script:OldRecord, '{ "version": ')
             }
-            foreach ($with in @{ Package = (New-TestZip "1.2.0") }, @{ Package = ""; Rollback = $true }) {
+            # -RemoveSlot of that very version stops too: every machine run reads every
+            # version's version.json first (docs/IT_DEPLOYMENT.md, "Return codes").
+            foreach ($with in @{ Package = (New-TestZip "1.2.0") }, @{ Package = ""; Rollback = $true },
+                              @{ Package = ""; Rollback = $false; RemoveSlot = "1.0.0" }) {
                 $script:Stops = @()
                 try { { Invoke-TestInstall $with.Package $with } | Should -Throw "STOP 1" }
                 finally { Close-Held }
