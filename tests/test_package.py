@@ -22,6 +22,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import build_package as bp  # noqa: E402
 
 
+def certificate_table_offset(data):
+    """Where a PE file's certificate-table entry (data directory 4) starts."""
+    table = int.from_bytes(data[0x3C:0x40], "little") + 24
+    return table + (112 if data[table:table + 2] == b"\x0b\x02" else 96) + 4 * 8
+
+
+def certificate_table(path):
+    """A PE file's certificate-table entry: eight zero bytes when it carries no
+    signature of its own."""
+    data = Path(path).read_bytes()
+    offset = certificate_table_offset(data)
+    return data[offset:offset + 8]
+
+
 class PackageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -410,17 +424,147 @@ class ReproducibleBuildTests(unittest.TestCase):
                     self.assertRaisesRegex(SystemExit, "bad or unreadable signature"):
                 bp.signers(folder, paths)
 
+    def catalog_answer(self, script, **files):
+        """Get-AuthenticodeSignature's answer for a file this machine catalogues
+        by hash: the catalog's signer, not the file's."""
+        Path(files["out"]).write_text(json.dumps([
+            {"status": "Valid", "signer": "CN=PSF", "thumbprint": "AB", "timestamped": True,
+             "type": "Authenticode"},
+            {"status": "Valid", "signer": "CN=Microsoft Windows", "thumbprint": "CD",
+             "timestamped": True, "type": "Catalog"}]), encoding="utf-8-sig")
+        return subprocess.CompletedProcess([], 0, "", "")
+
     def test_a_signature_from_the_machines_catalog_is_refused(self):
         # Get-AuthenticodeSignature falls back to the system catalogs: such a
-        # signer belongs to this machine, not to the file that ships.
+        # signer belongs to this machine, not to the file that ships. Without a
+        # valid signature of the file's own, the build stops and says why.
+        paths = ["runtime/python.exe", "runtime/msvcp140.dll"]
+        for code, shown in ((-2146762496, "0x800B0100"),      # TRUST_E_NOSIGNATURE
+                            (-2146869232, "0x80096010")):     # TRUST_E_BAD_DIGEST
+            own = {"runtime/msvcp140.dll": {"code": code, "signer": "", "thumbprint": "",
+                                            "timestamped": False}}
+            with mock.patch.object(bp, "powershell", self.catalog_answer), \
+                    mock.patch.object(bp, "embedded_signatures", return_value=own) as read, \
+                    self.assertRaisesRegex(SystemExit, "msvcp140.dll: signature from this "
+                                           f"machine's catalog, not the file .*{shown}"):
+                bp.signers(self.root, paths)
+            read.assert_called_once_with(self.root, ["runtime/msvcp140.dll"])
+
+    def test_a_catalogued_file_is_judged_by_its_own_signature(self):
+        # The same Visual C++ runtime installed on the build machine catalogues
+        # the shipped copies by hash: their own valid signature is what counts,
+        # so the allowlist sees the same signer on every machine.
+        own = {"runtime/msvcp140.dll": {"code": 0, "thumbprint": "EF", "timestamped": True,
+                                        "signer": "CN=Microsoft Windows Software "
+                                                  "Compatibility Publisher"}}
+        with mock.patch.object(bp, "powershell", self.catalog_answer), \
+                mock.patch.object(bp, "embedded_signatures", return_value=own):
+            result = bp.signers(self.root, ["runtime/python.exe", "runtime/msvcp140.dll"])
+        self.assertEqual(result["runtime/msvcp140.dll"], {
+            "status": "Valid", "signer": "CN=Microsoft Windows Software Compatibility Publisher",
+            "thumbprint": "EF", "timestamped": True, "type": "Authenticode"})
+        self.assertEqual(result["runtime/python.exe"]["signer"], "CN=PSF")
+
+    def test_no_file_only_check_runs_when_nothing_is_catalogued(self):
         def fake_powershell(script, **files):
             Path(files["out"]).write_text(json.dumps([
-                {"status": "Valid", "signer": "CN=Microsoft Windows", "thumbprint": "AB",
-                 "timestamped": True, "type": "Catalog"}]), encoding="utf-8-sig")
+                {"status": "Valid", "signer": "CN=PSF", "thumbprint": "AB",
+                 "timestamped": True, "type": "Authenticode"}]), encoding="utf-8-sig")
             return subprocess.CompletedProcess([], 0, "", "")
         with mock.patch.object(bp, "powershell", fake_powershell), \
-                self.assertRaisesRegex(SystemExit, "catalog"):
-            bp.signers(self.root, ["runtime/msvcp140.dll"])
+                mock.patch.object(bp, "embedded_signatures") as read:
+            bp.signers(self.root, ["runtime/python.exe"])
+        read.assert_not_called()
+
+    def test_the_file_only_check_reads_paths_outside_the_command(self):
+        folder = self.root / "it's here"                  # a quote in the folder name
+        seen = {}
+
+        def fake_powershell(script, **files):
+            seen["script"], seen["list"] = script, Path(files["list"]).read_text("utf-8")
+            seen["source"] = Path(files["source"]).read_text("utf-8")
+            Path(files["out"]).write_text(json.dumps([
+                {"code": 0, "signer": "CN=M", "thumbprint": "AB", "timestamped": True}]),
+                encoding="utf-8-sig")
+            return subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(bp, "powershell", fake_powershell):
+            result = bp.embedded_signatures(folder, ["runtime/lib/a.dll"])
+        self.assertNotIn(str(folder), seen["script"])
+        self.assertEqual(seen["list"].splitlines(), [f"{folder}\\runtime\\lib\\a.dll"])
+        self.assertEqual(seen["source"], bp.EMBEDDED_SIGNATURE_CS)
+        self.assertIn("dwUnionChoice = WTD_CHOICE_FILE", seen["source"])   # no catalog
+        self.assertIn("WTD_CHOICE_FILE = 1", seen["source"])
+        self.assertIn("WTHelperGetProvSignerFromChain", seen["source"])    # what it verified
+        self.assertTrue(seen["script"].startswith("$ErrorActionPreference = 'Stop';"))
+        self.assertEqual(result, {"runtime/lib/a.dll": {
+            "code": 0, "signer": "CN=M", "thumbprint": "AB", "timestamped": True}})
+
+    def test_a_file_only_answer_without_a_code_stops_the_build(self):
+        # A row with no integer code (a script that broke part-way) is never
+        # read as a pass.
+        for row in ({"code": None}, {"code": True}, {"signer": "CN=M"}):
+            def fake_powershell(script, row=row, **files):
+                Path(files["out"]).write_text(json.dumps([row]), encoding="utf-8-sig")
+                return subprocess.CompletedProcess([], 0, "", "Add-Type failed")
+            with mock.patch.object(bp, "powershell", fake_powershell), \
+                    self.assertRaisesRegex(SystemExit, "one result per binary: Add-Type failed"):
+                bp.embedded_signatures(self.root, ["runtime/a.dll"])
+
+    @unittest.skipUnless(sys.platform == "win32", "runs Windows PowerShell")
+    def test_a_file_only_a_catalog_signs_stops_the_build(self):
+        # A copy of a System32 program that Windows signs only by catalog: the
+        # catalog still lists it (by hash), but the file carries no signature.
+        system = Path(bp.windows_powershell.system_folder())
+        folder = self.root / "pkg"
+        folder.mkdir()
+        for name in ("cmd.exe", "where.exe", "findstr.exe"):
+            shutil.copyfile(system / name, folder / "catalogued.exe")
+            if certificate_table(folder / "catalogued.exe") != bytes(8):
+                continue                       # it carries a signature of its own
+            with mock.patch.object(bp, "embedded_signatures", side_effect=SystemExit("seen")):
+                try:
+                    bp.signers(folder, ["catalogued.exe"])
+                except SystemExit as e:
+                    if str(e) != "seen":
+                        raise
+                    break
+        else:
+            self.skipTest("no System32 program here is signed by catalog only")
+        with self.assertRaisesRegex(SystemExit, "catalogued.exe: signature from this "
+                                    "machine's catalog, not the file .*0x800B0100"):
+            bp.signers(folder, ["catalogued.exe"])
+
+    @unittest.skipUnless(sys.platform == "win32", "runs Windows PowerShell")
+    def test_the_file_only_check_matches_windows_and_refuses_a_changed_file(self):
+        # This interpreter's python.exe carries its own PSF signature (python.org
+        # builds; skipped where it does not). The file-only reading must agree
+        # with Get-AuthenticodeSignature, and refuse a changed or unsigned copy.
+        folder = self.root / "pkg"
+        folder.mkdir()
+        data = Path(sys._base_executable).read_bytes()
+        (folder / "signed.exe").write_bytes(data)
+        changed = bytearray(data)
+        changed[len(data) // 3] ^= 0xFF
+        (folder / "changed.exe").write_bytes(changed)
+        with mock.patch.object(bp, "embedded_signatures",
+                               side_effect=AssertionError("catalogued")):
+            try:
+                windows = bp.signers(folder, ["signed.exe"])["signed.exe"]
+            except AssertionError:
+                self.skipTest(f"a catalog here lists {sys._base_executable}")
+        if windows.get("type") != "Authenticode" or windows["status"] != "Valid":
+            self.skipTest(f"{sys._base_executable} carries no embedded signature here")
+        table = certificate_table_offset(data)
+        unsigned = bytearray(data)
+        unsigned[table:table + 8] = bytes(8)              # no certificate table
+        (folder / "unsigned.exe").write_bytes(unsigned)
+        own = bp.embedded_signatures(folder, ["signed.exe", "changed.exe", "unsigned.exe"])
+        self.assertEqual(own["signed.exe"], {
+            "code": 0, "signer": windows["signer"], "thumbprint": windows["thumbprint"],
+            "timestamped": windows["timestamped"]})
+        self.assertEqual(own["changed.exe"]["code"] & 0xFFFFFFFF, 0x80096010)
+        self.assertEqual(own["unsigned.exe"]["code"] & 0xFFFFFFFF, 0x800B0100)
+        self.assertEqual(own["changed.exe"]["signer"], "")
 
     def test_windows_powershell_runs_from_the_system_folder_with_its_own_modules(self):
         # GitHub's runners start the build from PowerShell 7, whose module path
