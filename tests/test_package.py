@@ -22,7 +22,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import build_package as bp  # noqa: E402
 
 
-
 def certificate_table_offset(data):
     """Where a PE file's certificate-table entry (data directory 4) starts."""
     table = int.from_bytes(data[0x3C:0x40], "little") + 24
@@ -35,6 +34,7 @@ def certificate_table(path):
     data = Path(path).read_bytes()
     offset = certificate_table_offset(data)
     return data[offset:offset + 8]
+
 
 class PackageTests(unittest.TestCase):
     def setUp(self):
