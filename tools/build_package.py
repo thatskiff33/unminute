@@ -1651,7 +1651,7 @@ def signers(folder, paths):
             continue
         result[p] = {"status": "Valid", "signer": own["signer"],
                      "thumbprint": own["thumbprint"], "timestamped": own["timestamped"],
-                     "type": "Embedded"}
+                     "type": "Authenticode"}
     if bad:
         sys.exit("Binaries with a bad or unreadable signature:\n" + "\n".join(bad)
                  + (f"\nPowerShell said: {errors}" if errors else ""))

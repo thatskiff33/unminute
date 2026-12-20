@@ -415,7 +415,7 @@ class ReproducibleBuildTests(unittest.TestCase):
         by hash: the catalog's signer, not the file's."""
         Path(files["out"]).write_text(json.dumps([
             {"status": "Valid", "signer": "CN=PSF", "thumbprint": "AB", "timestamped": True,
-             "type": "Embedded"},
+             "type": "Authenticode"},
             {"status": "Valid", "signer": "CN=Microsoft Windows", "thumbprint": "CD",
              "timestamped": True, "type": "Catalog"}]), encoding="utf-8-sig")
         return subprocess.CompletedProcess([], 0, "", "")
@@ -448,14 +448,14 @@ class ReproducibleBuildTests(unittest.TestCase):
             result = bp.signers(self.root, ["runtime/python.exe", "runtime/msvcp140.dll"])
         self.assertEqual(result["runtime/msvcp140.dll"], {
             "status": "Valid", "signer": "CN=Microsoft Windows Software Compatibility Publisher",
-            "thumbprint": "EF", "timestamped": True, "type": "Embedded"})
+            "thumbprint": "EF", "timestamped": True, "type": "Authenticode"})
         self.assertEqual(result["runtime/python.exe"]["signer"], "CN=PSF")
 
     def test_no_file_only_check_runs_when_nothing_is_catalogued(self):
         def fake_powershell(script, **files):
             Path(files["out"]).write_text(json.dumps([
                 {"status": "Valid", "signer": "CN=PSF", "thumbprint": "AB",
-                 "timestamped": True, "type": "Embedded"}]), encoding="utf-8-sig")
+                 "timestamped": True, "type": "Authenticode"}]), encoding="utf-8-sig")
             return subprocess.CompletedProcess([], 0, "", "")
         with mock.patch.object(bp, "powershell", fake_powershell), \
                 mock.patch.object(bp, "embedded_signatures") as read:
@@ -495,7 +495,7 @@ class ReproducibleBuildTests(unittest.TestCase):
         changed[len(data) // 3] ^= 0xFF
         (folder / "changed.exe").write_bytes(changed)
         windows = bp.signers(folder, ["signed.exe"])["signed.exe"]
-        if windows.get("type") != "Embedded" or windows["status"] != "Valid":
+        if windows.get("type") != "Authenticode" or windows["status"] != "Valid":
             self.skipTest(f"{sys._base_executable} carries no embedded signature here")
         table = int.from_bytes(data[0x3C:0x40], "little") + 24
         table += (112 if data[table:table + 2] == b"\x0b\x02" else 96) + 4 * 8
