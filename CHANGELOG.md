@@ -9,7 +9,7 @@ Changes not yet released are in [`changelog.d/`](changelog.d/README.md), one fil
 
 ## v0.5.0 (2026-12-20)
 
-Not an update in place from 0.4.3 or earlier: finish with the earlier version and uninstall it first (see Updates in docs/PACKAGING.md). An update from v0.5.0-preview.4 or a later preview keeps everything. v0.5.0-preview.9 and -preview.10 were never published, so their changes are listed here. See "Known limitations of v0.5.0" below.
+Not an update in place from 0.4.3 or earlier: finish with the earlier version and uninstall it first (see Updates in docs/PACKAGING.md). An update from v0.5.0-preview.4 or a later preview keeps everything; an update from v0.5.0-preview.3 or an earlier preview waits until the workspace is empty, as the v0.5.0-preview.4 notes describe. v0.5.0-preview.9 and -preview.10 were never published, so their changes are listed here. See "Known limitations of v0.5.0" below.
 
 - **More words recognised.** Parakeet now ends a stretch of speech after a 1-second pause instead of a tenth of a second, so it hears each phrase with more of its context. On eight public meeting recordings its word error rate fell from 24.0% to 21.2% (by 1.4 points on four more that were not used to choose the setting), without more invented words overall, and it used less processor time. Whisper is not affected. Sentences can be a little longer, so a sentence that two people share is slightly more often given one speaker's label (#107).
 - **Setup wording.** The welcome heading now reads "Unlimit your meeting minutes", the app's tagline, and the side panel is headed "Setup".
@@ -324,7 +324,7 @@ Known limitations of v0.5.0 (not verified; DEC-102, DEC-108):
 - **The lowest-supported laptop is not tested.** #189 sitting 2 (the packaged and crash checks on that laptop) was accepted as covered by live use, not run.
 - **Copy and open is not checked across browsers and policy settings.** It was accepted as covered by live use, not run.
 - **First-start timing on the lowest-supported laptop is not measured.** It was accepted as covered by live use, not run.
-- **Firm-wide rollout still needs two things.** The external penetration test (DEC-088) and the deploying organisation's own privacy impact assessment are still to come. Live use does not stand in for either.
+- **Two further items stay open for firm-wide rollout.** The external penetration test (DEC-088) and the deploying organisation's own privacy impact assessment are not done. Live use does not stand in for either.
 
 Security hardening (audit of 7 Dec 2026):
 
