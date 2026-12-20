@@ -146,6 +146,7 @@ SIGNATURE_OK = ("Valid", "NotSigned")
 # build check). Compiled by Add-Type only when a catalog answers.
 EMBEDDED_SIGNATURE_CS = r"""
 using System;
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography.X509Certificates;
 public static class UnminuteEmbeddedSignature {
@@ -180,6 +181,8 @@ public static class UnminuteEmbeddedSignature {
     WTD_STATEACTION_CLOSE = 2, WTD_CACHE_ONLY_URL_RETRIEVAL = 0x1000;
   const int E_FAIL = unchecked((int)0x80004005);
   static readonly Guid GenericVerifyV2 = new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE");
+  // The invariant culture, so PowerShell's [int] reads the minus sign on any Region setting.
+  static string Code(int code) { return code.ToString(CultureInfo.InvariantCulture); }
 
   // { code, signer, thumbprint, "1" if time-stamped }. code is WinVerifyTrust's
   // answer for the file alone (0: intact and trusted; otherwise an HRESULT such
@@ -193,26 +196,28 @@ public static class UnminuteEmbeddedSignature {
       dwStateAction = WTD_STATEACTION_VERIFY, dwProvFlags = WTD_CACHE_ONLY_URL_RETRIEVAL };
     IntPtr pfi = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(FileInfo)));
     IntPtr ptd = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(TrustData)));
+    bool written = false;
     try {
       Marshal.StructureToPtr(fi, pfi, false);
+      written = true;
       td.pFile = pfi;
       Marshal.StructureToPtr(td, ptd, false);
       int code = WinVerifyTrust(new IntPtr(-1), GenericVerifyV2, ptd);
       try {
-        if (code != 0) return new string[] { code.ToString(), "", "", "0" };
+        if (code != 0) return new string[] { Code(code), "", "", "0" };
         td = (TrustData)Marshal.PtrToStructure(ptd, typeof(TrustData));
         IntPtr provider = WTHelperProvDataFromStateData(td.hWVTStateData);
         IntPtr signer = provider == IntPtr.Zero ? IntPtr.Zero
           : WTHelperGetProvSignerFromChain(provider, 0, false, 0);
         IntPtr cert = signer == IntPtr.Zero ? IntPtr.Zero
           : WTHelperGetProvCertFromChain(signer, 0);
-        if (cert == IntPtr.Zero) return new string[] { E_FAIL.ToString(), "", "", "0" };
+        if (cert == IntPtr.Zero) return new string[] { Code(E_FAIL), "", "", "0" };
         var pc = (ProviderCert)Marshal.PtrToStructure(cert, typeof(ProviderCert));
         var ps = (ProviderSigner)Marshal.PtrToStructure(signer, typeof(ProviderSigner));
-        if (pc.pCert == IntPtr.Zero) return new string[] { E_FAIL.ToString(), "", "", "0" };
-        var x = new X509Certificate2(pc.pCert);
-        return new string[] { "0", x.Subject, x.Thumbprint,
-          ps.csCounterSigners == 1 ? "1" : "0" };
+        if (pc.pCert == IntPtr.Zero) return new string[] { Code(E_FAIL), "", "", "0" };
+        using (var x = new X509Certificate2(pc.pCert))
+          return new string[] { "0", x.Subject, x.Thumbprint,
+            ps.csCounterSigners == 1 ? "1" : "0" };
       } finally {
         td = (TrustData)Marshal.PtrToStructure(ptd, typeof(TrustData));
         td.dwStateAction = WTD_STATEACTION_CLOSE;
@@ -220,7 +225,7 @@ public static class UnminuteEmbeddedSignature {
         WinVerifyTrust(new IntPtr(-1), GenericVerifyV2, ptd);
       }
     } finally {
-      Marshal.DestroyStructure(pfi, typeof(FileInfo));
+      if (written) Marshal.DestroyStructure(pfi, typeof(FileInfo));
       Marshal.FreeHGlobal(pfi);
       Marshal.FreeHGlobal(ptd);
     }
@@ -1700,7 +1705,7 @@ def embedded_signatures(folder, paths):
         source.write_text(EMBEDDED_SIGNATURE_CS, encoding="utf-8")
         r = powershell(
             "$ErrorActionPreference = 'Stop';"
-            " Add-Type -ReferencedAssemblies System.Security -TypeDefinition"
+            " Add-Type -TypeDefinition"
             " (Get-Content -LiteralPath $env:UNMINUTE_SOURCE -Raw -Encoding UTF8);"
             " $r = foreach ($p in Get-Content -LiteralPath $env:UNMINUTE_LIST -Encoding UTF8) {"
             " $c = [UnminuteEmbeddedSignature]::Check($p);"

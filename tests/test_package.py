@@ -22,6 +22,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import build_package as bp  # noqa: E402
 
 
+
+def certificate_table_offset(data):
+    """Where a PE file's certificate-table entry (data directory 4) starts."""
+    table = int.from_bytes(data[0x3C:0x40], "little") + 24
+    return table + (112 if data[table:table + 2] == b"\x0b\x02" else 96) + 4 * 8
+
+
+def certificate_table(path):
+    """A PE file's certificate-table entry: eight zero bytes when it carries no
+    signature of its own."""
+    data = Path(path).read_bytes()
+    offset = certificate_table_offset(data)
+    return data[offset:offset + 8]
+
 class PackageTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -505,6 +519,8 @@ class ReproducibleBuildTests(unittest.TestCase):
         folder.mkdir()
         for name in ("cmd.exe", "where.exe", "findstr.exe"):
             shutil.copyfile(system / name, folder / "catalogued.exe")
+            if certificate_table(folder / "catalogued.exe") != bytes(8):
+                continue                       # it carries a signature of its own
             with mock.patch.object(bp, "embedded_signatures", side_effect=SystemExit("seen")):
                 try:
                     bp.signers(folder, ["catalogued.exe"])
@@ -538,8 +554,7 @@ class ReproducibleBuildTests(unittest.TestCase):
                 self.skipTest(f"a catalog here lists {sys._base_executable}")
         if windows.get("type") != "Authenticode" or windows["status"] != "Valid":
             self.skipTest(f"{sys._base_executable} carries no embedded signature here")
-        table = int.from_bytes(data[0x3C:0x40], "little") + 24
-        table += (112 if data[table:table + 2] == b"\x0b\x02" else 96) + 4 * 8
+        table = certificate_table_offset(data)
         unsigned = bytearray(data)
         unsigned[table:table + 8] = bytes(8)              # no certificate table
         (folder / "unsigned.exe").write_bytes(unsigned)
