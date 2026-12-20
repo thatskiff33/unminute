@@ -3609,7 +3609,7 @@ function ConvertFrom-Json {
         folder/case-*.json and prints case-NN=1 for an install's record, 0 otherwise."""
         text = (ROOT / "packaging" / "install.ps1").read_text(encoding="utf-8")
         start = text.index("$VersionPattern = '")
-        end = text.index("\n}\n", text.index("function Test-InstallRecord")) + 3
+        end = text.index("\n}\n", text.index("function Test-InstallRecord(")) + 3
         script = folder / "record-check.ps1"
         script.write_text('$ErrorActionPreference = "Stop"\n' + convert + text[start:end] + """
 foreach ($file in Get-ChildItem -LiteralPath $args[0] -Filter 'case-*.json' | Sort-Object Name) {
