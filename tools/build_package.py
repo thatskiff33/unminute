@@ -135,8 +135,77 @@ PACKAGED_SCRIPTS = ("install.ps1", "install.cmd", "uninstall.ps1")
 CRLF_SUFFIXES = (".cmd", ".ps1")
 # Signature states a package binary may have; anything else (a hash mismatch, an
 # untrusted or unreadable signature) fails the build, and so does a signature
-# found in this machine's catalogs rather than in the file itself.
+# found only in this machine's catalogs, with none valid in the file itself.
 SIGNATURE_OK = ("Valid", "NotSigned")
+# When Windows answers from a catalog, the build reads the file's own signature
+# instead, with WinVerifyTrust given the file alone (WTD_CHOICE_FILE: no catalog
+# lookup), and takes the signer from the PKCS #7 the file carries. A machine
+# with the same Visual C++ runtime installed catalogues Python's and the wheels'
+# Microsoft DLLs by hash, so Get-AuthenticodeSignature names the catalog's signer
+# there (the v0.5.0 local build check). Compiled by Add-Type only when needed.
+EMBEDDED_SIGNATURE_CS = r"""
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography.Pkcs;
+public static class UnminuteEmbeddedSignature {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct FileInfo { public uint cbStruct; public string pcwszFilePath; public IntPtr hFile;
+    public IntPtr pgKnownSubject; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct TrustData { public uint cbStruct; public IntPtr pPolicyCallbackData;
+    public IntPtr pSIPClientData; public uint dwUIChoice; public uint fdwRevocationChecks;
+    public uint dwUnionChoice; public IntPtr pFile; public uint dwStateAction;
+    public IntPtr hWVTStateData; public IntPtr pwszURLReference; public uint dwProvFlags;
+    public uint dwUIContext; public IntPtr pSignatureSettings; }
+  [DllImport("wintrust.dll", CharSet = CharSet.Unicode)]
+  static extern int WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid action,
+    IntPtr data);
+  // 0 when the file's own signature is intact and trusted; otherwise the HRESULT,
+  // such as TRUST_E_NOSIGNATURE or TRUST_E_BAD_DIGEST. Never looks in a catalog.
+  public static int Verify(string path) {
+    var fi = new FileInfo { cbStruct = (uint)Marshal.SizeOf(typeof(FileInfo)),
+      pcwszFilePath = path };
+    IntPtr pfi = Marshal.AllocHGlobal(Marshal.SizeOf(fi));
+    IntPtr ptd = IntPtr.Zero;
+    try {
+      Marshal.StructureToPtr(fi, pfi, false);
+      // WTD_UI_NONE, WTD_REVOKE_NONE, WTD_CHOICE_FILE, WTD_CACHE_ONLY_URL_RETRIEVAL
+      var td = new TrustData { cbStruct = (uint)Marshal.SizeOf(typeof(TrustData)),
+        dwUIChoice = 2, dwUnionChoice = 1, pFile = pfi, dwProvFlags = 0x1000 };
+      ptd = Marshal.AllocHGlobal(Marshal.SizeOf(td));
+      Marshal.StructureToPtr(td, ptd, false);
+      // WINTRUST_ACTION_GENERIC_VERIFY_V2
+      return WinVerifyTrust(new IntPtr(-1), new Guid("00AAC56B-CD44-11d0-8CC2-00C04FC295EE"),
+        ptd);
+    } finally {
+      if (ptd != IntPtr.Zero) Marshal.FreeHGlobal(ptd);
+      Marshal.FreeHGlobal(pfi);
+    }
+  }
+  // The signer of the PKCS #7 in the file's certificate table: subject,
+  // thumbprint, and whether it carries a time stamp (a counter-signature or an
+  // RFC 3161 token), as Get-AuthenticodeSignature reports them.
+  public static string[] Signer(string path) {
+    byte[] b = File.ReadAllBytes(path);
+    int opt = BitConverter.ToInt32(b, 0x3C) + 24;
+    int dirs = opt + (BitConverter.ToUInt16(b, opt) == 0x20B ? 112 : 96);
+    int table = BitConverter.ToInt32(b, dirs + 4 * 8);
+    int length = BitConverter.ToInt32(b, table);
+    byte[] blob = new byte[length - 8];
+    Array.Copy(b, table + 8, blob, 0, length - 8);
+    var cms = new SignedCms();
+    cms.Decode(blob);
+    var signer = cms.SignerInfos[0];
+    bool stamped = false;
+    foreach (var a in signer.UnsignedAttributes)
+      if (a.Oid.Value == "1.2.840.113549.1.9.6" || a.Oid.Value == "1.3.6.1.4.1.311.3.3.1")
+        stamped = true;
+    return new string[] { signer.Certificate.Subject, signer.Certificate.Thumbprint,
+      stamped ? "1" : "0" };
+  }
+}
+"""
 ALLOWLIST = PACKAGING / "binary-allowlist.json"
 APP_ALLOWLIST = PACKAGING / "app-allowlist.json"     # the app folder's source files (#136)
 BUDGETS = "tests/budgets.json"
@@ -1573,12 +1642,52 @@ def signers(folder, paths):
     result = dict(zip(paths, rows, strict=True))
     bad = [f"{p}: {r['status'] or 'no result'}" for p, r in result.items()
            if r["status"] not in SIGNATURE_OK]
-    bad += [f"{p}: signature from this machine's catalog, not the file" for p, r
-            in result.items() if r["status"] == "Valid" and r.get("type") == "Catalog"]
+    catalogued = [p for p, r in result.items()
+                  if r["status"] == "Valid" and r.get("type") == "Catalog"]
+    for p, own in (embedded_signatures(folder, catalogued) if catalogued else {}).items():
+        if own["code"] != 0:
+            bad.append(f"{p}: signature from this machine's catalog, not the file "
+                       f"(the file's own: 0x{own['code'] & 0xFFFFFFFF:08X})")
+            continue
+        result[p] = {"status": "Valid", "signer": own["signer"],
+                     "thumbprint": own["thumbprint"], "timestamped": own["timestamped"],
+                     "type": "Embedded"}
     if bad:
         sys.exit("Binaries with a bad or unreadable signature:\n" + "\n".join(bad)
                  + (f"\nPowerShell said: {errors}" if errors else ""))
     return result
+
+
+def embedded_signatures(folder, paths):
+    """{path: {code, signer, thumbprint, timestamped}} from each file's own
+    Authenticode signature, never a catalog, in one PowerShell run. `code` is
+    WinVerifyTrust's answer (0: intact and trusted); the signer is read only
+    when it is 0."""
+    plain = str(folder).removeprefix("\\\\?\\")
+    with tempfile.TemporaryDirectory() as tmp:
+        listed, out = Path(tmp) / "files.txt", Path(tmp) / "embedded.json"
+        source = Path(tmp) / "embedded.cs"
+        listed.write_text("\n".join(f"{plain}\\{p.replace('/', chr(92))}" for p in paths),
+                          encoding="utf-8")
+        source.write_text(EMBEDDED_SIGNATURE_CS, encoding="utf-8")
+        r = powershell(
+            "Add-Type -ReferencedAssemblies System.Security -TypeDefinition"
+            " (Get-Content -LiteralPath $env:UNMINUTE_SOURCE -Raw -Encoding UTF8);"
+            " $r = foreach ($p in Get-Content -LiteralPath $env:UNMINUTE_LIST -Encoding UTF8) {"
+            " $code = [UnminuteEmbeddedSignature]::Verify($p);"
+            " $s = if ($code -eq 0) { [UnminuteEmbeddedSignature]::Signer($p) }"
+            " else { @('', '', '0') };"
+            " [pscustomobject]@{ code = $code; signer = $s[0]; thumbprint = $s[1];"
+            " timestamped = $s[2] -eq '1' } };"
+            " ConvertTo-Json -InputObject @($r) -Compress | Set-Content -LiteralPath"
+            " $env:UNMINUTE_OUT -Encoding UTF8", list=listed, out=out, source=source)
+        if r.returncode or not out.is_file():
+            sys.exit("The file-only signature check failed: "
+                     + (said(r.stderr) or f"exit code {r.returncode}"))
+        rows = json.loads(out.read_text(encoding="utf-8-sig"))
+    if len(rows) != len(paths):
+        sys.exit("The file-only signature check did not return one result per binary.")
+    return dict(zip(paths, rows, strict=True))
 
 
 def binary_inventory(folder, signed):
