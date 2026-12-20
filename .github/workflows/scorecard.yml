@@ -15,7 +15,7 @@
 #   to read every rule, so that check scores what it can see; no extra token
 #   (and so no secret) is added.
 # - The action is pinned to a commit. Its action.yaml names its container
-#   image by tag (ghcr.io/ossf/scorecard-action:v2.5.0), not by digest. The
+#   image by tag (ghcr.io/ossf/scorecard-action:v2.6.0), not by digest. The
 #   image receives the job's token and the job holds no secret. With
 #   security-events: write that token can upload results, but also dismiss or
 #   reopen any code scanning alert (CodeQL's included) and delete analyses; it
