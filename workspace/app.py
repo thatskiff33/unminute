@@ -264,6 +264,7 @@ class Workspace(RecordingMixin, SettingsMixin, HandoffMixin, WatchedFoldersMixin
         self.policy = policy.PolicySource(reader=policy_reader or policy.read_registry)
         self._clipboard_clears = []       # (due, sequence, tries left) for ClipboardClearMinutes
         self._clipboard_lock = threading.Lock()
+        self._clipboard_run_lock = threading.Lock()   # one run of the due clears at a time
         self._policy_wake = threading.Event()   # a clear was scheduled, or closing
         self._opener = opener
         self._assistant_lock = threading.Lock()

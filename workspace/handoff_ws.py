@@ -46,6 +46,7 @@ class HandoffMixin:
         # when the app runs.
         _clipboard_clears: list[Any]
         _clipboard_lock: threading.Lock
+        _clipboard_run_lock: threading.Lock
         _clock: Any
         _policy_wake: threading.Event
         _templates: Any | None
@@ -231,7 +232,17 @@ class HandoffMixin:
         close, when there is no later, straight away, up to
         CLIPBOARD_CLOSE_TRIES. After the last try the copy stays, as without
         the policy. Every try is clipboard.clear_if_unchanged of the same
-        copy, so something copied since is never touched."""
+        copy, so something copied since is never touched.
+
+        One run at a time (_clipboard_run_lock): a run takes its clears off
+        the list and puts a busy one back only when it finishes, so the
+        close-time flush must wait for a run already going, or it would find
+        the list empty and the retry would be queued after the app has
+        stopped looking."""
+        with self._clipboard_run_lock:
+            self._run_clipboard_clears_locked(everything)
+
+    def _run_clipboard_clears_locked(self, everything):
         now = self._clock()
         with self._clipboard_lock:
             due = [c for c in self._clipboard_clears if everything or c[0] <= now]
@@ -276,7 +287,8 @@ class HandoffMixin:
         except UnsafePathError as exc:
             raise WorkspaceError(str(exc)) from exc
         target = Path(path)
-        if target.suffix.lower() != ".md":
+        appended = target.suffix.lower() != ".md"
+        if appended:
             target = target.with_name(target.name + ".md")
             if target.exists():
                 raise WorkspaceError(f"{target.name} already exists. Choose another name.")
@@ -294,9 +306,19 @@ class HandoffMixin:
                 f.write(out["markdown"])
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp, target)
+            # The dialog confirmed an overwrite only of the name it showed. A
+            # name with ".md" appended was never asked about, so a file made
+            # there since the check above must not be replaced: os.rename
+            # refuses an existing target on Windows (FileExistsError), where
+            # os.replace would overwrite it.
+            (os.rename if appended else os.replace)(tmp, target)
             made = False
         except OSError as exc:
+            # The swap refused, and the temporary file was made: a file with
+            # the appended name turned up since the check. Same refusal.
+            if appended and made and isinstance(exc, FileExistsError):
+                raise WorkspaceError(
+                    f"{target.name} already exists. Choose another name.") from exc
             reason = exc.strerror or "file error"
             raise WorkspaceError(f"Could not save the file: {reason}.") from exc
         finally:

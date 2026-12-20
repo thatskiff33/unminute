@@ -4,6 +4,7 @@
 #   python -m unittest discover -s tests -v
 
 import sys
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -753,6 +754,34 @@ class WorkspacePolicyTests(unittest.TestCase):
             now[0] += handoff_ws.CLIPBOARD_RETRY_S
             ws._policy_tick()
         self.assertEqual(clear.call_args_list, [mock.call(43), mock.call(43)])
+        self.assertEqual(ws._clipboard_clears, [])
+
+    def test_a_retry_queued_while_the_app_closes_is_not_lost(self):
+        # The policy thread has taken a due clear and finds the clipboard
+        # busy; the app closes meanwhile and flushes its list. The flush must
+        # wait for that run and then try the retry itself: it used to find
+        # the list empty, and the retry was queued after the app had stopped
+        # looking, so the copy outlived ClipboardClearMinutes.
+        from workspace import clipboard
+        ws = self.open(ClipboardClearMinutes=5)
+        ws._schedule_clipboard_clear(43, 0)
+        closing = threading.Thread(target=ws._flush_clipboard_clears)
+        tries = []
+
+        def busy_then_close_while_it_runs(sequence):
+            tries.append(sequence)
+            if len(tries) == 1:
+                closing.start()
+                closing.join(0.2)                  # blocked behind this run, or already done
+                raise clipboard.ClipboardError(self.BUSY)
+            return True
+
+        with mock.patch.object(clipboard, "clear_if_unchanged",
+                               side_effect=busy_then_close_while_it_runs):
+            ws._policy_tick()
+            closing.join(5)
+        self.assertFalse(closing.is_alive())
+        self.assertEqual(tries, [43, 43])          # tried again by the close flush
         self.assertEqual(ws._clipboard_clears, [])
 
     def test_something_copied_since_ends_the_retries(self):

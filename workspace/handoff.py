@@ -482,16 +482,18 @@ def set_options(store, mid, omitted, redactions):
     if not isinstance(omitted, list) or len(omitted) > MAX_OMITTED or not all(
             isinstance(i, int) and not isinstance(i, bool) for i in omitted):
         raise HandoffError("Expected a list of passages.")
-    if not isinstance(redactions, list) or not all(isinstance(r, str) for r in redactions):
+    if not isinstance(redactions, list):
+        raise HandoffError("Expected a list of words to redact.")
+    too_many = f"Up to {MAX_REDACTIONS} words or phrases can be redacted."
+    if len(redactions) > MAX_REDACTION_LINES:   # before any work on the list, types included
+        raise HandoffError(too_many)
+    if not all(isinstance(r, str) for r in redactions):
         raise HandoffError("Expected a list of words to redact.")
     v = store.active_version(mid)
     mine = set(store.passage_ids(v["id"])) if v else set()
     omitted = sorted(set(omitted) & mine)       # only this meeting's own passages
-    too_many = f"Up to {MAX_REDACTIONS} words or phrases can be redacted."
     too_long = (f"A word or phrase to redact can have up to {MAX_REDACTION_CHARS} "
                 "characters. Shorten it, or split it into two.")
-    if len(redactions) > MAX_REDACTION_LINES:   # before any work on the list
-        raise HandoffError(too_many)
     phrases, seen = [], set()
     for r in redactions:
         # Refused, never cut: a phrase cut short would redact something other
@@ -680,7 +682,13 @@ def _name_replacer(names, pseudo):
     parts = [f"(?P<n{i}>{_phrase_pattern(n)})" for i, n in enumerate(order)]
     alias = {f"n{i}": entries[n] for i, n in enumerate(order)}
     pattern = re.compile("|".join(parts), re.IGNORECASE)
-    return lambda text: pattern.sub(lambda m: alias[m.lastgroup], text)
+
+    def swap(m):
+        # A digit right after the name ("Hemi2026") would join the number to
+        # the pseudonym's own ("Speaker 22026"): a space keeps them apart.
+        nxt = m.string[m.end():m.end() + 1]
+        return alias[m.lastgroup] + (" " if re.match(r"\d", nxt) else "")
+    return lambda text: pattern.sub(swap, text)
 
 
 def build(store, mid, template, anonymise=False, title_in_name=False):

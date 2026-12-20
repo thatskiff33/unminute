@@ -334,6 +334,17 @@ class HandoffTests(unittest.TestCase):
         self.assertTrue(transcript_body(out["markdown"]).startswith("# Speaker 1_2026-11-03\n"))
         self.assertNotIn("smith", out["combined"].casefold())
 
+    def test_a_replaced_name_is_kept_apart_from_a_digit_after_it(self):
+        # A name followed straight by a number ("Hemi2026") must not run into
+        # the pseudonym's own number: "Speaker 22026" would read as speaker 22.
+        rename = handoff._name_replacer({"A": ["Hemi"], "B": ["Aroha Smith"]},
+                                        {"A": "Speaker 2", "B": "Speaker 1"})
+        self.assertEqual("Speaker 2 2026 notes, Speaker 2 and Speaker 1 7",
+                         rename("Hemi2026 notes, Hemi and Aroha_Smith7"))
+        # Nothing is added where no digit follows, or one comes before.
+        self.assertEqual("Speaker 2_2026, Speaker 2. 2026Speaker 2",
+                         rename("Hemi_2026, Hemi. 2026Hemi"))
+
     def test_each_phrase_reports_how_often_it_was_found(self):
         # M1: a phrase that matched nothing is visible, not silent.
         self.review()
@@ -390,6 +401,14 @@ class HandoffTests(unittest.TestCase):
                 handoff.set_options(self.store, self.mid, [],
                                     [f"p{i}" for i in range(handoff.MAX_REDACTION_LINES)])
             self.assertEqual(normalised.call_count, most + 1)     # stopped at the first too many
+        self.assertEqual(handoff.options(self.store, self.mid)["redactions"], ["kept"])
+        # The length is checked before the entries are walked for their type:
+        # an over-long list of anything is refused as too long, untouched.
+        with self.assertRaisesRegex(HandoffError, f"Up to {most} words"):
+            handoff.set_options(self.store, self.mid, [],
+                                [None] * (handoff.MAX_REDACTION_LINES + 1))
+        with self.assertRaisesRegex(HandoffError, "Expected a list of words"):
+            handoff.set_options(self.store, self.mid, [], ["fine", None])
         self.assertEqual(handoff.options(self.store, self.mid)["redactions"], ["kept"])
         # Repeats and blank lines do not count towards the limit, as before.
         phrases = [f"p{i}" for i in range(most)]
@@ -1191,6 +1210,88 @@ class SaveTests(unittest.TestCase):
         with self.assertRaisesRegex(WorkspaceError, "already exists"):
             self.save("plan v1.2")
         self.assertEqual(self.names(), ["plan v1.2.md"])
+
+    def test_a_file_made_under_the_appended_name_since_the_check_is_not_replaced(self):
+        # The check for "plan.md" and the swap are not one step: a file made
+        # there between them (here, while the temporary file is flushed) was
+        # never asked about and stays as it is.
+        from workspace import handoff_ws
+        from workspace.app import WorkspaceError
+        real_fsync = os.fsync
+
+        def fsync_then_other_program_saves(fd):
+            real_fsync(fd)
+            (self.folder / "plan.md").write_text("made by another program", encoding="utf-8")
+
+        with mock.patch.object(handoff_ws.os, "fsync", fsync_then_other_program_saves):
+            with self.assertRaisesRegex(WorkspaceError, r"^plan\.md already exists\. Choose "
+                                                       r"another name\.$"):
+                self.save("plan")
+        self.assertEqual((self.folder / "plan.md").read_text(encoding="utf-8"),
+                         "made by another program")
+        self.assertEqual(self.names(), ["plan.md"])         # the temporary file is gone
+        self.ws._record_handoff.assert_not_called()
+
+
+@unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
+class SaveSwapTests(unittest.TestCase):
+    """The swap in Save Markdown, with the path checks and the swap itself
+    stood in so it runs anywhere (SaveTests runs the real thing on Windows):
+    a name the dialog confirmed is replaced, a name with ".md" appended never
+    is."""
+
+    def setUp(self):
+        from workspace.app import Workspace
+        self.tmp = tempfile.TemporaryDirectory()
+        self.folder = Path(self.tmp.name) / "chosen"
+        self.folder.mkdir()
+        self.ws = Workspace(Path(self.tmp.name) / "ws", Path(self.tmp.name) / "models",
+                            start=False, battery=False, protector=keyprotect.TestProtector())
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(self.ws.close)
+        self.out = {"markdown": "# Board meeting\n", "template": {"id": "minutes"},
+                    "anonymised": False, "omitted": 0, "redactions": 0}
+        for patch in (mock.patch.object(self.ws, "_checked", return_value=self.out),
+                      mock.patch.object(self.ws, "_record_handoff"),
+                      mock.patch("workspace.safe_paths.check_raw")):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def save(self, name):
+        return self.ws.save_handoff_to("m" * 32, "minutes", str(self.folder / name), "digest")
+
+    def test_an_appended_name_is_swapped_in_without_replacing_and_a_chosen_one_with(self):
+        from workspace import handoff_ws
+        with mock.patch.object(handoff_ws.os, "rename", wraps=os.rename) as renamed, \
+                mock.patch.object(handoff_ws.os, "replace", wraps=os.replace) as replaced:
+            self.save("plan")
+            self.assertEqual((renamed.call_count, replaced.call_count), (1, 0))
+            self.save("plan.md")                 # the dialog asked about this name
+            self.assertEqual((renamed.call_count, replaced.call_count), (1, 1))
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["plan.md"])
+
+    def test_a_refused_swap_of_an_appended_name_is_the_not_asked_about_refusal(self):
+        from workspace import handoff_ws
+        from workspace.app import WorkspaceError
+        with mock.patch.object(handoff_ws.os, "rename",
+                               side_effect=FileExistsError(17, "File exists")):
+            with self.assertRaisesRegex(WorkspaceError, r"^plan\.md already exists\. Choose "
+                                                       r"another name\.$"):
+                self.save("plan")
+        # The temporary file is removed, and nothing left the app.
+        self.assertEqual(list(self.folder.iterdir()), [])
+        self.ws._record_handoff.assert_not_called()
+
+    def test_a_refused_swap_of_a_chosen_name_is_a_failed_save(self):
+        # Only the appended name is the "not asked about" case.
+        from workspace import handoff_ws
+        from workspace.app import WorkspaceError
+        with mock.patch.object(handoff_ws.os, "replace",
+                               side_effect=FileExistsError(17, "File exists")):
+            with self.assertRaisesRegex(WorkspaceError,
+                                        r"^Could not save the file: File exists\.$"):
+                self.save("plan.md")
+        self.assertEqual(list(self.folder.iterdir()), [])
 
 
 # The page's own showRedactionMatches (workspace/ui/handoff.js), run in
