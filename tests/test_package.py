@@ -478,9 +478,45 @@ class ReproducibleBuildTests(unittest.TestCase):
         self.assertNotIn(str(folder), seen["script"])
         self.assertEqual(seen["list"].splitlines(), [f"{folder}\\runtime\\lib\\a.dll"])
         self.assertEqual(seen["source"], bp.EMBEDDED_SIGNATURE_CS)
-        self.assertIn("dwUnionChoice = 1", seen["source"])        # WTD_CHOICE_FILE only
+        self.assertIn("dwUnionChoice = WTD_CHOICE_FILE", seen["source"])   # no catalog
+        self.assertIn("WTD_CHOICE_FILE = 1", seen["source"])
+        self.assertIn("WTHelperGetProvSignerFromChain", seen["source"])    # what it verified
+        self.assertTrue(seen["script"].startswith("$ErrorActionPreference = 'Stop';"))
         self.assertEqual(result, {"runtime/lib/a.dll": {
             "code": 0, "signer": "CN=M", "thumbprint": "AB", "timestamped": True}})
+
+    def test_a_file_only_answer_without_a_code_stops_the_build(self):
+        # A row with no integer code (a script that broke part-way) is never
+        # read as a pass.
+        for row in ({"code": None}, {"code": True}, {"signer": "CN=M"}):
+            def fake_powershell(script, row=row, **files):
+                Path(files["out"]).write_text(json.dumps([row]), encoding="utf-8-sig")
+                return subprocess.CompletedProcess([], 0, "", "Add-Type failed")
+            with mock.patch.object(bp, "powershell", fake_powershell), \
+                    self.assertRaisesRegex(SystemExit, "one result per binary: Add-Type failed"):
+                bp.embedded_signatures(self.root, ["runtime/a.dll"])
+
+    @unittest.skipUnless(sys.platform == "win32", "runs Windows PowerShell")
+    def test_a_file_only_a_catalog_signs_stops_the_build(self):
+        # A copy of a System32 program that Windows signs only by catalog: the
+        # catalog still lists it (by hash), but the file carries no signature.
+        system = Path(bp.windows_powershell.system_folder())
+        folder = self.root / "pkg"
+        folder.mkdir()
+        for name in ("cmd.exe", "where.exe", "findstr.exe"):
+            shutil.copyfile(system / name, folder / "catalogued.exe")
+            with mock.patch.object(bp, "embedded_signatures", side_effect=SystemExit("seen")):
+                try:
+                    bp.signers(folder, ["catalogued.exe"])
+                except SystemExit as e:
+                    if str(e) != "seen":
+                        raise
+                    break
+        else:
+            self.skipTest("no System32 program here is signed by catalog only")
+        with self.assertRaisesRegex(SystemExit, "catalogued.exe: signature from this "
+                                    "machine's catalog, not the file .*0x800B0100"):
+            bp.signers(folder, ["catalogued.exe"])
 
     @unittest.skipUnless(sys.platform == "win32", "runs Windows PowerShell")
     def test_the_file_only_check_matches_windows_and_refuses_a_changed_file(self):
@@ -494,7 +530,12 @@ class ReproducibleBuildTests(unittest.TestCase):
         changed = bytearray(data)
         changed[len(data) // 3] ^= 0xFF
         (folder / "changed.exe").write_bytes(changed)
-        windows = bp.signers(folder, ["signed.exe"])["signed.exe"]
+        with mock.patch.object(bp, "embedded_signatures",
+                               side_effect=AssertionError("catalogued")):
+            try:
+                windows = bp.signers(folder, ["signed.exe"])["signed.exe"]
+            except AssertionError:
+                self.skipTest(f"a catalog here lists {sys._base_executable}")
         if windows.get("type") != "Authenticode" or windows["status"] != "Valid":
             self.skipTest(f"{sys._base_executable} carries no embedded signature here")
         table = int.from_bytes(data[0x3C:0x40], "little") + 24
