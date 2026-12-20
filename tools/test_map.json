@@ -231,6 +231,9 @@
    "workspace/settings_ws.py",
    "workspace/watched_ws.py"
   ],
+  "test_clipboard": [
+   "workspace/clipboard.py"
+  ],
   "test_cloud_intake": [
    "tools/windows_powershell.py",
    "workspace/app.py",
@@ -467,6 +470,7 @@
    "workspace/recording_ws.py",
    "workspace/settings_ws.py",
    "workspace/speaker_names.py",
+   "workspace/ui/**",
    "workspace/watched_ws.py"
   ],
   "test_hardening": [
