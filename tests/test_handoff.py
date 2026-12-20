@@ -1107,6 +1107,7 @@ class HalfWritten:
         raise OSError(28, "No space left on device")
 
 
+@unittest.skipUnless(os.name == "nt", "imports use Windows path rules (the app is Windows-only)")
 @unittest.skipUnless(HAVE_NUMPY, "numpy not installed")
 class SaveTests(unittest.TestCase):
     """Save Markdown writes the whole file or nothing (audit of 7 Dec 2026,
