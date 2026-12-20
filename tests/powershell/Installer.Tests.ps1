@@ -190,6 +190,14 @@ Describe "the tests' own safety check" {
         Register-Uninstall $target "1.0.0"
         Test-Path -LiteralPath (Join-Path $script:ScratchPrograms "Unminute.lnk") -PathType Leaf | Should -BeTrue
         (Get-ItemProperty -LiteralPath $script:ScratchKey).DisplayVersion | Should -BeExactly "1.0.0"
+        # The uninstall command names Windows PowerShell by its full path under the
+        # system folder, never a bare name looked up on PATH (audit of 312d9a73, L19).
+        $windowsPowerShell = Join-Path ([Environment]::SystemDirectory) "WindowsPowerShell\v1.0\powershell.exe"
+        [IO.File]::Exists($windowsPowerShell) | Should -BeTrue
+        $entry = Get-ItemProperty -LiteralPath $script:ScratchKey
+        $entry.UninstallString | Should -BeExactly ("`"$windowsPowerShell`" -NoProfile -ExecutionPolicy Bypass " +
+            "-File `"$($Options.InstallDir)\uninstall.ps1`" -InstallDir `"$($Options.InstallDir)`"")
+        $entry.QuietUninstallString | Should -BeExactly "$($entry.UninstallString) -Silent"
     }
 
     It "loads every script in these tests only through the checks, and starts none" {

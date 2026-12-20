@@ -232,6 +232,33 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(_clean_text("Aroha\u202e", 40, label=True), "Aroha")
         self.assertEqual(_clean_text("kept\u200d", 40), "kept\u200d")
 
+    def test_text_far_over_its_limit_is_refused_before_any_work_on_it(self):
+        # Audit of 7 Dec 2026, L5: the whole text was cleaned before its
+        # length was checked. Far over the limit it is refused first, with
+        # the same message; within the allowance for what cleaning removes
+        # it is cleaned and checked as before.
+        from workspace import app
+        from workspace.app import WorkspaceError, _clean_text
+        most = 2 * 40 + app.CLEAN_SLACK_CHARS           # the most looked at for a limit of 40
+        with mock.patch.object(app, "_plain_label", wraps=app._plain_label) as cleaned:
+            for text in ("x" * (most + 1), "\x00" * (most + 1), " " * 10**6):
+                with self.assertRaisesRegex(WorkspaceError,
+                                            r"^That is too long \(limit 40 characters\)\.$"):
+                    _clean_text(text, 40, label=True)
+            cleaned.assert_not_called()
+            # Accepted as before: what cleaning removes does not count.
+            self.assertEqual(_clean_text("\x00" * (most - 40) + "y" * 40, 40, label=True),
+                             "y" * 40)
+            self.assertEqual(cleaned.call_count, 1)
+        windows_lines = "line\r\n" * 8                  # each "\r" goes: 40 characters stay
+        self.assertEqual(_clean_text(windows_lines + "\r\n" * 30, 40), ("line\n" * 8).strip())
+        self.assertEqual(_clean_text("  " + "z" * 40 + "\n\n", 40), "z" * 40)
+        with self.assertRaisesRegex(WorkspaceError,
+                                    r"^That is too long \(limit 40 characters\)\.$"):
+            _clean_text("z" * 41, 40)
+        with self.assertRaisesRegex(WorkspaceError, "^Expected text.$"):
+            _clean_text(["x"] * 10**6, 40)
+
     def test_titles_keep_the_joiners_persian_and_indic_scripts_need(self):
         # #111 D2 review (round 1, info): the zero-width non-joiner (U+200C)
         # and joiner (U+200D) are format characters too, but they are part of

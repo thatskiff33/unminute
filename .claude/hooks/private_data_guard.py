@@ -74,6 +74,10 @@
 # 60 s timeout blocks the call (Claude Code 2.1.295 and later; earlier versions
 # let such a call through). A checkout with no hook file still allows, so the git
 # command to get back is not blocked; the exact conditions are below ("Exit 2").
+# The same command also runs on Linux (a Sekreton sandbox), in PowerShell 7, by a
+# branch for Unix systems in front of the Windows command, which it leaves as it
+# was; that branch also blocks under WSL and in a project folder that holds
+# anything named extracted (below).
 # Claude Code lets a call through when a hook runs past its
 # time limit, so time is bounded too (#221 round 1). The common shapes of a
 # long command are read in linear time (a 500 KB heredoc, 40,000 backslashes, 3,000
@@ -170,6 +174,20 @@
 #     checkout of a branch from before the hook existed, which has no hook file
 #     and so runs without the guard (CLAUDE_PROJECT_DIR is the folder the session
 #     started in, also for work in other worktrees);
+#   - on Linux (a Sekreton sandbox), where paths are POSIX paths. The checks of a
+#     folder that holds extracted/ read Windows paths only, so the command in
+#     settings.json blocks every call when the folder the session started in holds
+#     anything named extracted. A folder holding extracted/ anywhere else (another
+#     checkout, or one deeper inside) is not protected from copies, archives and
+#     recursive or unrestricted searches of it (cp -r, rsync -a, tar, zip -r,
+#     grep -r, find, ls -R, rg -uu). In a file tool's path, a .. after a folder
+#     that does not exist or is a link to elsewhere (nosuch/../extracted/x) is
+#     judged where Linux resolves it, not where a tool that resolves .. as text
+#     reads. With no LOCALAPPDATA, a search from the home folder is not caught,
+#     which matters only where Windows data is reachable: the command blocks under
+#     WSL and where a drvfs mount is present, not where Windows data is mounted in
+#     another way (cifs, ntfs3, vboxsf). A link to extracted/ is not followed on
+#     either system;
 #   - Codex does not run the hook (AGENTS.md P2: review for Codex).
 # Known false positives, which fail closed: from main's check, unminute\workspace
 # as a relative path of its own (ls unminute/workspace from the folder above a
@@ -214,7 +232,20 @@
 # on PATH, skip it when the file is absent from an existing folder (a branch from
 # before it existed; only for a hook path under 260 characters, which Windows
 # PowerShell can test), and turn any exit but 0 into 2 (PowerShell would
-# otherwise report the 2 as a 1).
+# otherwise report the 2 as a 1). Claude Code has no way to give an entry to one
+# system only, so on a Unix system (Linux, with PowerShell 7 installed) a branch in
+# front of that command, which Windows skips, runs instead: it blocks when
+# CLAUDE_PROJECT_DIR is not an absolute path to an existing folder; under WSL or
+# where a drvfs mount is present (WSL's variables or binfmt entry, a drvfs mount),
+# or when /proc/mounts cannot be read; when that folder holds anything named
+# extracted (a folder, a file or a link, in any case) or cannot be looked in; or
+# when python3 is not on PATH. That check matches the exact name extracted in any
+# case, not names that only start with it (extracted.bak, Extracted.txt), as the
+# guard itself names the data folder. It skips the guard when its file is absent, as
+# above; otherwise it sets $LASTEXITCODE to 1, runs the python3 program PATH names
+# by its path (so a profile cannot leave the code at 0 or put a function in its
+# place), and turns any exit but 0 into 2. Without PowerShell, Claude Code cannot
+# start the hook, and onFailure blocks every call.
 
 import bisect
 import fnmatch
