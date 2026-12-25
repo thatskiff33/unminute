@@ -175,7 +175,8 @@ The Release workflow (`.github/workflows/release.yml`, #111 B3) builds, signs an
      - the provenance and the SBOM attestations both verify, one run for each predicate type;
      - `tools/evidence.py check`, given the four reports, names the missing performance report as its only problem;
      - after publishing as a full release marked Latest, every file's name and GitHub digest match the ones checked, and the release is immutable.
-     Every later release needs all five reports.
+     What happened: the window check then failed on one item, the page's microphone request, because the computer had no microphone in that session, and it was not run again (the owner's decision DEC-111). v0.5.0 was published by hand on 25 December 2026 with seven files, without the performance and window reports, and its notes state both limits.
+     Every later release needs all five reports. Before the window check, make sure Windows lists a microphone: a Remote Desktop session has none unless the connection shares one.
 4. **Approve.** When the five reports are attached and the notes state the measuring machine, the owner opens the workflow run on GitHub, chooses Review deployments and approves `release`. Approve only after the evidence is attached. The publish job then checks:
    - the draft holds exactly the zip, its `.sha256`, the SBOM, the attestation bundle and the five evidence reports, with nothing missing or added;
    - the zip and the SBOM are the ones the build job made;
