@@ -196,7 +196,7 @@ Security hardening (#111, slice B2):
 
 Security hardening (#111, slice B3):
 
-- **Releases are built by GitHub, with signed build provenance.** Each package is built from the tagged code on GitHub's own servers, with a signed record of how it was built and a signed software bill of materials, and is published only after the owner approves it. The zip itself is still not code-signed. A release also has to pass the performance, crash, lifecycle, window and accessibility checks, run against that exact package. IT can check a download before packaging it with `tools/intune/Get-VerifiedRelease.ps1`.
+- **Releases are built by GitHub, with signed build provenance.** Each package is built from the tagged code on GitHub's own servers, with a signed record of how it was built and a signed software bill of materials, and is published only after the owner approves it. The zip itself is still not code-signed. A release also has to pass the performance, crash, lifecycle, window and accessibility checks, run against that exact package. v0.5.0 is an exception: its performance check was not run (see "Known limitations of v0.5.0"). IT can check a download before packaging it with `tools/intune/Get-VerifiedRelease.ps1`.
 - **The release build no longer fails its signature check when started from PowerShell 7, as on GitHub's runners.** The check that the bundled Python is signed by the Python Software Foundation is as strict as before, and Windows PowerShell now runs only from the Windows system folder, with modules only from the folders an administrator controls.
 
 Security hardening (#111, slice B4):
@@ -325,7 +325,7 @@ Known limitations of v0.5.0 (not verified; DEC-102, DEC-108, DEC-110):
 - **Copy and open is not checked across browsers and policy settings.** It was accepted as covered by live use, not run.
 - **First-start timing on the lowest-supported laptop is not measured.** It was accepted as covered by live use, not run.
 - **Two further items stay open for firm-wide rollout.** The external penetration test (DEC-088) and the deploying organisation's own privacy impact assessment are not done. Live use does not stand in for either.
-- **Speed and memory use are not measured for this release.** The performance check was not run on v0.5.0 (DEC-110). The last published measurements are v0.5.0-preview.8's, made on a different computer.
+- **Speed and memory use are not measured for this release.** The performance check was not run on v0.5.0 (DEC-110). The last published measurements are v0.5.0-preview.8's, which were over one budget (recording with the window visible).
 
 Known weakness in v0.5.0:
 

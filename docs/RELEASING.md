@@ -169,7 +169,13 @@ The Release workflow (`.github/workflows/release.yml`, #111 B3) builds, signs an
    - If a previous version is installed, check that the update keeps the workspace.
    - Work through docs/RELEASE_CHECKLIST.md. For a full release, decide explicitly on each open item in "Before a business release": either verified, or listed as a known limitation in the notes. The notes come from the changelog at the tag, so put known limitations there before tagging (`--summary`), or edit the draft's notes before approving.
    - Attach only the five `evidence-*.json` reports: the publish job refuses a draft holding any other file.
-   - **v0.5.0 only (the owner's decision DEC-110, 25 Dec 2026):** the performance check is not run, so the publish job cannot pass and the draft is published by hand. Before that, the publish job's other checks are made by hand on the draft: its files, the zip's and the SBOM's SHA-256, and both attestations. The release notes say which checks were not run. Every later release needs all five reports.
+   - **v0.5.0 only (the owner's decision DEC-110, 25 Dec 2026):** the performance check is not run, so the publish job cannot pass, and the draft is published by hand. Leave the job unapproved. Only `evidence-perf.json` is excused: every other step of the publish job in `.github/workflows/release.yml` is repeated by hand, on a fresh download of the draft into a new, empty folder, with the job's own commands and every flag they use (step 3's `gh attestation verify` checks less):
+     - it is still a draft, holding exactly eight files: the zip, its `.sha256`, the SBOM, the attestation bundle and the four other reports;
+     - the zip and the SBOM have the SHA-256 values the Build job gave (compare with that run's `package` artifact, not the draft's own `.sha256`), and the `.sha256` file names that zip and value;
+     - the provenance and the SBOM attestations both verify, one run for each predicate type;
+     - `tools/evidence.py check`, given the four reports, names the missing performance report as its only problem;
+     - after publishing as a full release marked Latest, every file's name and GitHub digest match the ones checked, and the release is immutable.
+     Every later release needs all five reports.
 4. **Approve.** When the five reports are attached and the notes state the measuring machine, the owner opens the workflow run on GitHub, chooses Review deployments and approves `release`. Approve only after the evidence is attached. The publish job then checks:
    - the draft holds exactly the zip, its `.sha256`, the SBOM, the attestation bundle and the five evidence reports, with nothing missing or added;
    - the zip and the SBOM are the ones the build job made;
